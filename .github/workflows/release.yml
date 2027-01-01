@@ -1,0 +1,138 @@
+name: Release DMusic
+
+on:
+  push:
+    branches:
+      - master
+      - main
+    tags:
+      - 'v*'
+      - '[0-9]*.[0-9]*.[0-9]*'
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: 'Release notes (optional)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Release (Windows x64)
+    runs-on: windows-latest
+    if: github.event_name != 'push' || github.ref_type == 'tag' || contains(github.event.head_commit.message, 'release')
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify version & resolve metadata
+        id: meta
+        shell: pwsh
+        env:
+          DISPATCH_NOTES: ${{ inputs.notes }}
+        run: |
+          $cargoToml = Get-Content Cargo.toml -Raw -Encoding UTF8
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Cannot find version in Cargo.toml"
+          }
+          $ver = $Matches[1]
+          $refType = "${{ github.ref_type }}"
+          $refName = "${{ github.ref_name }}"
+          if ($refType -eq "tag") {
+            $tagVer = $refName.TrimStart('v', 'V')
+            if ($tagVer -ne $ver) {
+              throw "Tag ($refName) does not match Cargo.toml version ($ver). Please bump Cargo.toml first."
+            }
+            $tag = $refName
+          } else {
+            $tag = "v$ver"
+          }
+
+          $notes = $env:DISPATCH_NOTES
+          if ([string]::IsNullOrWhiteSpace($notes) -and $refType -eq "tag") {
+            $tagMsg = (git tag -l --format="%(contents)" $tag | Out-String).Trim()
+            if (-not [string]::IsNullOrWhiteSpace($tagMsg)) {
+              $notes = $tagMsg
+            }
+          }
+          $hasCustomNotes = -not [string]::IsNullOrWhiteSpace($notes)
+          if (-not $hasCustomNotes) {
+            $notes = "DMusic $ver (Rust + CPUI 0.5.0)"
+          }
+
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "has_custom_notes=$($hasCustomNotes.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $notesFile = Join-Path $env:RUNNER_TEMP "release_notes.txt"
+          [System.IO.File]::WriteAllText($notesFile, $notes, (New-Object System.Text.UTF8Encoding($false)))
+          "notes_file=$notesFile" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Run tests
+        shell: pwsh
+        run: cargo test --lib
+
+      - name: Build & Package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = "${{ steps.meta.outputs.version }}"
+          $notes = [System.IO.File]::ReadAllText("${{ steps.meta.outputs.notes_file }}", [System.Text.Encoding]::UTF8).Trim()
+          $repo = "${{ github.repository }}"
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          Write-Host "Building DMusic (release)..."
+          cargo build --release --bin DMusic
+          $zipName = "DMusic.$ver.win_x64.zip"
+          $zipPath = "dist/$zipName"
+          Compress-Archive -Path "target/release/DMusic.exe" -DestinationPath $zipPath -Force
+
+          $manifest = [ordered]@{
+            version = $ver
+            notes = $notes
+            packages = [ordered]@{
+              standard = [ordered]@{
+                name = $zipName
+                url = "https://github.com/$repo/releases/latest/download/$zipName"
+                size = [int64](Get-Item $zipPath).Length
+              }
+            }
+          }
+          $json = $manifest | ConvertTo-Json -Depth 4
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path dist) "latest.json"), $json, (New-Object System.Text.UTF8Encoding($false)))
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = "${{ steps.meta.outputs.version }}"
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $files = @(
+            "dist/DMusic.$ver.win_x64.zip",
+            "dist/latest.json"
+          )
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @files --clobber
+          } else {
+            if ("${{ steps.meta.outputs.has_custom_notes }}" -eq "true") {
+              $notesFile = "${{ steps.meta.outputs.notes_file }}"
+              gh release create $tag @files --title "DMusic $ver" --notes-file $notesFile
+            } else {
+              gh release create $tag @files --title "DMusic $ver" --generate-notes
+            }
+          }
