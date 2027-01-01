@@ -1,5 +1,7 @@
 /target/
 /dist/
+/data/
+/_tmp/
 /update/
 /cache/
 /cache.json

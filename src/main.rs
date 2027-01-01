@@ -12,6 +12,11 @@ fn main() -> Result<(), cpui::Error> {
         return Ok(());
     }
 
+    dmusic::log::init();
+    std::panic::set_hook(Box::new(|info| {
+        dmusic::log::error(format!("panic: {info}"));
+    }));
+
     let mut theme = Theme::dark();
     theme.background = Color::hex(0x101014);
     theme.surface = Color::hex(0x18181d);

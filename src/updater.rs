@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::exe_dir;
 
 pub const LATEST_JSON_URL: &str =
-    "https://github.com/dhjz/DMusic/releases/latest/download/latest.json";
+    "https://github.com/dhjz/dmusic/releases/latest/download/latest.json";
 
 pub const MIRROR_PRESETS: &[(&str, &str)] = &[
     ("https://x.199311.xyz/", "x.199311.xyz (默认)"),
@@ -135,6 +135,7 @@ fn make_agent(timeout_secs: u64) -> ureq::Agent {
         .tls_config(
             ureq::tls::TlsConfig::builder()
                 .provider(ureq::tls::TlsProvider::NativeTls)
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
                 .build(),
         )
         .build()
@@ -188,7 +189,7 @@ pub fn check_update(mirror: &str) -> Result<CheckResult, String> {
     }
     let raw_url = if pkg.url.trim().is_empty() {
         format!(
-            "https://github.com/dhjz/DMusic/releases/latest/download/{}",
+            "https://github.com/dhjz/dmusic/releases/latest/download/{}",
             pkg.name.trim()
         )
     } else {
@@ -225,7 +226,7 @@ pub fn spawn_download_and_extract(
 }
 
 fn update_dir() -> PathBuf {
-    exe_dir().join("update")
+    crate::config::data_dir().join("update")
 }
 
 fn download_and_extract(
@@ -437,18 +438,18 @@ pub fn extract_zip(data: &[u8], dest_dir: &Path) -> Result<Vec<PathBuf>, String>
     Ok(extracted)
 }
 
-/// 本地已存在的用户配置不应被更新包里的文件覆盖。
+/// 本地已存在的用户配置不应被更新包里的文件覆盖（配置位于 `data/` 目录下）。
 fn preserve_local_configs(staging_dir: &Path, target_dir: &Path) -> Result<Vec<&'static str>, String> {
-    const PRESERVED: &[&str] = &["config.json", "cache.json"];
+    const PRESERVED: &[&str] = &["data/config.json", "data/list.json", "data/cache.json"];
     let mut kept = Vec::new();
-    for name in PRESERVED {
-        if !target_dir.join(name).is_file() {
+    for rel in PRESERVED {
+        if !target_dir.join(rel).is_file() {
             continue;
         }
-        let staged = staging_dir.join(name);
+        let staged = staging_dir.join(rel);
         if staged.exists() {
-            fs::remove_file(&staged).map_err(|e| format!("保留本地配置 {name} 失败：{e}"))?;
-            kept.push(*name);
+            fs::remove_file(&staged).map_err(|e| format!("保留本地配置 {rel} 失败：{e}"))?;
+            kept.push(*rel);
         }
     }
     Ok(kept)
@@ -646,16 +647,17 @@ mod tests {
         let staging = temp.join("staging");
         let target = temp.join("target");
         fs::create_dir_all(&staging).unwrap();
-        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(staging.join("data")).unwrap();
+        fs::create_dir_all(target.join("data")).unwrap();
         fs::write(staging.join("DMusic.exe"), b"new exe").unwrap();
-        fs::write(staging.join("config.json"), b"new json").unwrap();
-        fs::write(target.join("config.json"), b"local json").unwrap();
+        fs::write(staging.join("data/config.json"), b"new json").unwrap();
+        fs::write(target.join("data/config.json"), b"local json").unwrap();
 
         let kept = preserve_local_configs(&staging, &target).unwrap();
-        assert_eq!(kept, vec!["config.json"]);
-        assert!(!staging.join("config.json").exists());
+        assert_eq!(kept, vec!["data/config.json"]);
+        assert!(!staging.join("data/config.json").exists());
         assert!(staging.join("DMusic.exe").exists());
-        assert_eq!(fs::read(target.join("config.json")).unwrap(), b"local json");
+        assert_eq!(fs::read(target.join("data/config.json")).unwrap(), b"local json");
 
         let _ = fs::remove_dir_all(&temp);
     }

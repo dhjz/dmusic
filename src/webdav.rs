@@ -665,15 +665,27 @@ pub fn list_library(
             let (stem, ext) = split_ext(&decoded);
             let ext_l = ext.to_ascii_lowercase();
             let (artist, title) = split_name(stem, &dir_name);
+            let tid = track_id(&source_key, &url);
             let lyrics = match lrcs.get(&stem.to_lowercase()) {
                 Some(lrc_url) => LyricsSource::Remote {
                     url: lrc_url.clone(),
                     auth: auth.clone(),
                 },
-                None => LyricsSource::None,
+                None => {
+                    // 在线搜索后缓存到 data/lyrics/<id>.lrc 的歌词
+                    let cached = crate::config::lyrics_cache_dir().join(format!("{:016x}.lrc", tid));
+                    match std::fs::read(&cached)
+                        .ok()
+                        .map(|b| crate::library::decode_text(&b))
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        Some(text) => LyricsSource::Text(text),
+                        None => LyricsSource::None,
+                    }
+                }
             };
             let track = Track {
-                id: track_id(&source_key, &url),
+                id: tid,
                 source: SourceRef::WebDav(lib_idx),
                 source_key: source_key.clone(),
                 path: url,

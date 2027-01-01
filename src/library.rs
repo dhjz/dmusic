@@ -268,6 +268,9 @@ impl MetaCache {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
         let s = serde_json::to_string(self).map_err(|e| e.to_string())?;
         fs::write(path, s).map_err(|e| e.to_string())
     }
@@ -405,23 +408,6 @@ fn scan_local_file(root_idx: usize, root: &str, path: &Path, cache: &mut MetaCac
         .unwrap_or(0);
     let path_str = path.to_string_lossy().to_string();
 
-    let cached = cache
-        .entries
-        .get(&path_str)
-        .filter(|c| c.mtime_ms == mtime_ms && c.size == size)
-        .cloned();
-
-    let meta = match cached {
-        Some(m) => m,
-        None => {
-            let m = parse_audio_meta(path, mtime_ms, size);
-            cache.entries.insert(path_str.clone(), m.clone());
-            m
-        }
-    };
-
-    let source_key = format!("local:{}", root.trim());
-    let id = track_id(&source_key, &path_str);
     let file_name = path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
@@ -431,6 +417,32 @@ fn scan_local_file(root_idx: usize, root: &str, path: &Path, cache: &mut MetaCac
         .and_then(|p| p.file_name())
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    let cached = cache
+        .entries
+        .get(&path_str)
+        .filter(|c| c.mtime_ms == mtime_ms && c.size == size)
+        .cloned();
+
+    let meta = match cached {
+        Some(mut m) => {
+            // 历史缓存里可能已存有脏标签（如 artist/title 均为 kuwo），读缓存时同样校验回退。
+            sanitize_meta_names(&mut m, &stem, &dir_name);
+            m
+        }
+        None => {
+            let m = parse_audio_meta(path, mtime_ms, size);
+            cache.entries.insert(path_str.clone(), m.clone());
+            m
+        }
+    };
+
+    let source_key = format!("local:{}", root.trim());
+    let id = track_id(&source_key, &path_str);
 
     let lyrics = if let Some(text) = find_lrc_text(path) {
         LyricsSource::Text(text)
@@ -558,7 +570,88 @@ fn parse_audio_meta(path: &Path, mtime_ms: u64, size: u64) -> CachedMeta {
         artist.trim().to_string()
     };
     m.album = album.trim().to_string();
+    sanitize_meta_names(&mut m, &stem, &dir_name);
     m
+}
+
+/// 标签字段是否为明显无效的占位/来源名（例如酷我下载的文件把 title、artist 都写成 `kuwo`）。
+fn is_bogus_tag_value(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return true;
+    }
+    let lower = t.to_lowercase();
+    const JUNK: &[&str] = &[
+        "kuwo", "kugou", "kw", "qqmusic", "qq music", "netease", "music",
+        "酷我", "酷我音乐", "酷狗", "酷狗音乐", "qq音乐", "网易云音乐", "百度音乐", "咪咕音乐",
+        "未知", "未知歌手", "未知艺术家", "unknown", "unknown artist", "unknown title",
+        "网络歌手", "网络歌曲", "歌手", "歌名", "artist", "title", "various artists", "va",
+        "n/a", "null", "none", "untitled", "no title",
+    ];
+    if JUNK.contains(&lower.as_str()) {
+        return true;
+    }
+    if lower.contains("http://") || lower.contains("https://") || lower.contains("www.") {
+        return true;
+    }
+    // 整个字段只有标点/空白/符号（如 "---"、"..."）
+    if !t.chars().any(|c| c.is_alphanumeric()) {
+        return true;
+    }
+    false
+}
+
+/// 校验并修正标签里的标题/歌手/专辑：无效值回退到文件名解析（`歌手 - 歌名`）或留空。
+fn sanitize_meta_names(m: &mut CachedMeta, stem: &str, dir: &str) {
+    let (guess_artist, guess_title) = split_name(stem, dir);
+    let mut title = m.title.trim().to_string();
+    let mut artist = m.artist.trim().to_string();
+    let mut title_bad = is_bogus_tag_value(&title);
+    let mut artist_bad = is_bogus_tag_value(&artist);
+    // 标题与歌手完全相同（典型：下载器把两个字段写成同一个来源名）视为脏数据
+    if !title.is_empty() && title.eq_ignore_ascii_case(&artist) {
+        title_bad = true;
+        artist_bad = true;
+    }
+    if title_bad {
+        title = guess_title;
+    }
+    if artist_bad {
+        artist = guess_artist;
+    }
+    m.title = title;
+    m.artist = artist;
+    let album = m.album.trim().to_string();
+    m.album = if is_bogus_tag_value(&album) {
+        String::new()
+    } else {
+        album
+    };
+}
+
+/// 把标题/歌手/专辑写回本地音频文件的原始标签（lofty 重写标签区，不改音频数据）。
+/// 返回写回后重新解析的元数据；失败返回可直接展示给用户的错误文本。
+pub fn write_tags(path: &Path, title: &str, artist: &str, album: &str) -> Result<CachedMeta, String> {
+    let mut tf = read_tagged(path)
+        .ok_or_else(|| "无法读取该音频文件（可能格式不受支持）".to_string())?;
+    let primary = tf.file_type().primary_tag_type();
+    if tf.tag(primary).is_none() {
+        tf.insert_tag(lofty::tag::Tag::new(primary));
+    }
+    let tag = tf.tag_mut(primary).ok_or_else(|| "无法创建标签".to_string())?;
+    tag.set_title(title.trim().to_string());
+    tag.set_artist(artist.trim().to_string());
+    tag.set_album(album.trim().to_string());
+    tf.save_to_path(path, lofty::config::WriteOptions::default())
+        .map_err(|e| format!("写入标签失败：{e}"))?;
+    let meta_fs = fs::metadata(path).map_err(|e| format!("读取文件信息失败：{e}"))?;
+    let mtime_ms = meta_fs
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    Ok(parse_audio_meta(path, mtime_ms, meta_fs.len()))
 }
 
 // ---------------------------------------------------------------------------
@@ -616,6 +709,31 @@ mod tests {
     fn strip_suffix() {
         assert_eq!(strip_bracket_suffix("夜的第七章 (Demo)").as_deref(), Some("夜的第七章"));
         assert_eq!(strip_bracket_suffix("七里香").as_deref(), None);
+    }
+
+    #[test]
+    fn sanitize_bogus_tags_falls_back_to_filename() {
+        let mut m = CachedMeta {
+            title: "kuwo".into(),
+            artist: "kuwo".into(),
+            album: "kuwo".into(),
+            ..Default::default()
+        };
+        sanitize_meta_names(&mut m, "周杰伦 - 七里香", "周杰伦");
+        assert_eq!(m.title, "七里香");
+        assert_eq!(m.artist, "周杰伦");
+        assert_eq!(m.album, "");
+
+        let mut ok = CachedMeta {
+            title: "七里香".into(),
+            artist: "周杰伦".into(),
+            album: "七里香".into(),
+            ..Default::default()
+        };
+        sanitize_meta_names(&mut ok, "track01", "unknown dir");
+        assert_eq!(ok.title, "七里香");
+        assert_eq!(ok.artist, "周杰伦");
+        assert_eq!(ok.album, "七里香");
     }
 
     #[test]

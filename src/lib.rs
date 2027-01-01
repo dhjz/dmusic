@@ -1,6 +1,10 @@
 pub mod app;
 pub mod config;
+pub mod desklyrics;
+pub mod hotkeys;
 pub mod library;
+pub mod log;
+pub mod lrclib;
 pub mod lyrics;
 pub mod player;
 pub mod updater;

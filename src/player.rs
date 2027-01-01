@@ -45,6 +45,8 @@ pub struct PlayerState {
 
 enum Cmd {
     Open(String),
+    /// 打开音频但不自动播放（用于启动时恢复上次的当前歌曲），并跳到 `position` 秒处。
+    LoadPaused(String, f64),
     Play,
     Pause,
     Seek(f64),
@@ -80,6 +82,12 @@ impl Player {
 
     pub fn open(&self, target: &str) {
         let _ = self.tx.send(Cmd::Open(target.to_string()));
+    }
+
+    pub fn load_paused(&self, target: &str, position: f64) {
+        let _ = self
+            .tx
+            .send(Cmd::LoadPaused(target.to_string(), position.max(0.0)));
     }
 
     pub fn play(&self) {
@@ -194,6 +202,9 @@ fn engine_thread(rx: Receiver<Cmd>, shared: Arc<Shared>, volume: f64) {
 
     let mut opened = false;
     let mut signal_last: (u8, u64) = (ST_IDLE, 0);
+    // 恢复当前歌曲时待应用的续播位置（秒）：媒体就绪（NaturalDuration > 0）后才 SetPosition，
+    // 否则 MediaPlayer 会忽略过早的设置。
+    let mut pending_restore: Option<f64> = None;
     loop {
         let mut cmds: Vec<Cmd> = Vec::new();
         match rx.recv_timeout(Duration::from_millis(40)) {
@@ -210,6 +221,7 @@ fn engine_thread(rx: Receiver<Cmd>, shared: Arc<Shared>, volume: f64) {
                 Cmd::Open(target) => {
                     *failed.lock().unwrap() = None;
                     ended.store(false, Ordering::SeqCst);
+                    pending_restore = None;
                     shared.pos_ms.store(0, Ordering::Relaxed);
                     shared.dur_ms.store(0, Ordering::Relaxed);
                     shared.state.store(ST_OPENING, Ordering::Relaxed);
@@ -223,8 +235,41 @@ fn engine_thread(rx: Receiver<Cmd>, shared: Arc<Shared>, volume: f64) {
                         }
                     }
                 }
+                Cmd::LoadPaused(target, position) => {
+                    *failed.lock().unwrap() = None;
+                    ended.store(false, Ordering::SeqCst);
+                    shared.pos_ms.store(0, Ordering::Relaxed);
+                    shared.dur_ms.store(0, Ordering::Relaxed);
+                    shared.state.store(ST_OPENING, Ordering::Relaxed);
+                    let pos = position.clamp(0.0, 86400.0);
+                    pending_restore = if pos > 0.5 { Some(pos) } else { None };
+                    // 先把共享位置设为恢复值，界面立即显示上次进度（媒体就绪后再真正 SetPosition）。
+                    shared
+                        .pos_ms
+                        .store((pos * 1000.0) as u64, Ordering::Relaxed);
+                    match open_source(&target) {
+                        Ok(()) => {
+                            opened = true;
+                            let _ = player.Pause();
+                            shared.state.store(ST_PAUSED, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            pending_restore = None;
+                            shared.pos_ms.store(0, Ordering::Relaxed);
+                            *failed.lock().unwrap() = Some(format!("打开音频失败：{e}"));
+                        }
+                    }
+                }
                 Cmd::Play => {
                     if opened {
+                        // 恢复的续播位置若还没应用，播放前先尝试设置一次（不可用则等 tick 就绪后再设）。
+                        if let Some(want) = pending_restore
+                            && let Ok(s) = player.PlaybackSession()
+                        {
+                            let _ = s.SetPosition(TimeSpan {
+                                Duration: (want * 1e7) as i64,
+                            });
+                        }
                         if shared.state.load(Ordering::Relaxed) == ST_ENDED {
                             if let Ok(s) = player.PlaybackSession() {
                                 let _ = s.SetPosition(TimeSpan { Duration: 0 });
@@ -240,6 +285,7 @@ fn engine_thread(rx: Receiver<Cmd>, shared: Arc<Shared>, volume: f64) {
                     }
                 }
                 Cmd::Seek(secs) => {
+                    pending_restore = None;
                     if opened {
                         if let Ok(s) = player.PlaybackSession() {
                             let _ = s.SetPosition(TimeSpan {
@@ -255,6 +301,7 @@ fn engine_thread(rx: Receiver<Cmd>, shared: Arc<Shared>, volume: f64) {
                     let _ = player.SetVolume(v);
                 }
                 Cmd::Stop => {
+                    pending_restore = None;
                     if opened {
                         let _ = player.Pause();
                         if let Ok(s) = player.PlaybackSession() {
@@ -276,8 +323,31 @@ fn engine_thread(rx: Receiver<Cmd>, shared: Arc<Shared>, volume: f64) {
             break 'tick;
         }
         if let Some(err) = failed.lock().unwrap().take() {
+            pending_restore = None;
             *shared.error.lock().unwrap() = Some(err);
             shared.state.store(ST_ERROR, Ordering::Relaxed);
+            break 'tick;
+        }
+        // 续播：等媒体就绪后把位置设到恢复点；设置当轮跳过位置写回，下一轮读回真实值。
+        if pending_restore.is_some() {
+            let ready = player
+                .PlaybackSession()
+                .map(|s| s.NaturalDuration().map(|t| t.Duration > 0).unwrap_or(false))
+                .unwrap_or(false);
+            if ready {
+                if let Some(want) = pending_restore.take()
+                    && let Ok(s) = player.PlaybackSession()
+                {
+                    let _ = s.SetPosition(TimeSpan {
+                        Duration: (want * 1e7) as i64,
+                    });
+                    shared
+                        .pos_ms
+                        .store((want * 1000.0) as u64, Ordering::Relaxed);
+                }
+                break 'tick;
+            }
+            // 未就绪：保持共享位置为恢复值，等下一轮再试。
             break 'tick;
         }
         let Ok(session) = player.PlaybackSession() else {

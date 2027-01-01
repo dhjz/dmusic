@@ -1,4 +1,6 @@
-//! 配置与缓存文件的读写：与 exe 同目录的 `config.json` / `cache.json`。
+//! 配置与缓存文件的读写：全部放在 exe 同目录的 `data/` 目录下
+//! （`data/config.json`、`data/list.json`、`data/cache.json`、`data/cache/`、`data/update/`、`data/logs/`）。
+//! `config.json` 只放设置；播放数据（播放列表 / 当前歌曲 / 播放模式）独立存 `list.json`。
 
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -72,22 +74,76 @@ pub struct PlaylistEntry {
     pub path: String,
 }
 
+/// 播放数据文件（`data/list.json`）：与设置分离，存播放列表、当前播放歌曲与播放模式。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlaylistFile {
+    pub playlist: Vec<PlaylistEntry>,
+    pub current: Option<PlaylistEntry>,
+    pub play_mode: PlayMode,
+    /// 当前播放歌曲的播放进度（秒），退出/定时保存，启动恢复当前歌曲时续播。
+    pub position: f64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub roots: Vec<String>,
     pub webdav: Vec<WebdavConfig>,
     pub volume: f32,
-    pub play_mode: PlayMode,
-    pub playlist: Vec<PlaylistEntry>,
     /// 预留：歌词在线补取（默认关闭，后续版本启用）。
     pub lyrics_online: bool,
     /// 关闭主窗口时最小化到托盘（音乐继续播放）。
     pub close_to_tray: bool,
     /// 在线更新镜像源前缀（空字符串表示直连 GitHub）。
     pub update_mirror: String,
+    /// 歌词搜索（lrclib.net）使用的 HTTP 代理，默认本地 10809；留空表示直连。
+    pub lyric_search_proxy: String,
     /// 满屏歌词字号（px）。
     pub lyric_font_size: f32,
+    /// 主界面（中栏）歌词基准字号（px，非当前行；当前行略大），可在歌词头用 -/+ 调节。
+    pub mid_lyric_font_size: f32,
+    /// 桌面歌词开关。
+    pub desktop_lyrics: bool,
+    /// 桌面歌词锁定（鼠标穿透）。
+    pub dl_locked: bool,
+    /// 桌面歌词字号（逻辑 px）。
+    pub dl_font_size: f32,
+    /// 桌面歌词配色方案索引（见 `desklyrics::DL_SCHEMES`）。
+    pub dl_scheme: usize,
+    /// 桌面歌词是否加粗（默认不加粗）。
+    pub dl_bold: bool,
+    /// 桌面歌词排版模式：0 双行、1 单行、2 单行两列。
+    pub dl_mode: usize,
+    /// 桌面歌词是否描边（默认开启）。
+    pub dl_outline: bool,
+    /// 桌面歌词描边配色索引（见 `desklyrics::DL_OUTLINE_SCHEMES`）。
+    pub dl_outline_scheme: usize,
+    /// 单行两列时左右两列文字的间距（逻辑 px，默认 48，范围 0–240）。
+    pub dl_col_gap: i32,
+    /// 暂停时是否隐藏桌面歌词窗口（默认 false：暂停保持原色显示，不变灰）。
+    pub dl_hide_on_pause: bool,
+    /// 歌词搜索保存时是否将繁体中文转为简体中文。
+    pub lyric_t2s: bool,
+    /// 歌词是否允许点击某行跳转到对应时间（主窗口与满屏共用）。
+    pub lyric_click_seek: bool,
+    /// 歌词是否自动滚动跟随当前播放行（主窗口与满屏共用）。
+    pub lyric_auto_scroll: bool,
+    /// 桌面歌词窗口位置（逻辑像素）；`-1` 表示自动放置。
+    pub dl_x: i32,
+    pub dl_y: i32,
+    /// 上次选择音乐文件夹时所在的目录（下次打开文件夹选择器的初始目录）。
+    pub last_pick_dir: String,
+    /// 全局快捷键：播放/暂停（空串表示不启用）。
+    pub hk_play_pause: String,
+    /// 全局快捷键：显示/隐藏桌面歌词。
+    pub hk_desk_lyrics: String,
+    /// 全局快捷键：上一首。
+    pub hk_prev: String,
+    /// 全局快捷键：下一首。
+    pub hk_next: String,
+    /// 全局快捷键：显示/隐藏主窗口面板。
+    pub hk_panel: String,
 }
 
 impl Default for AppConfig {
@@ -96,12 +152,33 @@ impl Default for AppConfig {
             roots: Vec::new(),
             webdav: Vec::new(),
             volume: 0.8,
-            play_mode: PlayMode::ListLoop,
-            playlist: Vec::new(),
             lyrics_online: false,
             close_to_tray: true,
             update_mirror: "https://x.199311.xyz/".to_string(),
+            lyric_search_proxy: "http://127.0.0.1:10809".to_string(),
             lyric_font_size: 48.0,
+            mid_lyric_font_size: 13.0,
+            desktop_lyrics: false,
+            dl_locked: false,
+            dl_font_size: 34.0,
+            dl_scheme: 0,
+            dl_bold: false,
+            dl_mode: 0,
+            dl_outline: true,
+            dl_outline_scheme: 0,
+            dl_col_gap: 48,
+            dl_hide_on_pause: false,
+            lyric_t2s: true,
+            lyric_click_seek: true,
+            lyric_auto_scroll: true,
+            dl_x: -1,
+            dl_y: -1,
+            last_pick_dir: String::new(),
+            hk_play_pause: "Ctrl+Alt+Space".to_string(),
+            hk_desk_lyrics: "Ctrl+Alt+L".to_string(),
+            hk_prev: "Ctrl+Alt+Left".to_string(),
+            hk_next: "Ctrl+Alt+Right".to_string(),
+            hk_panel: "Ctrl+Alt+M".to_string(),
         }
     }
 }
@@ -113,12 +190,61 @@ pub fn exe_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// 程序数据目录：exe 同目录下的 `data/`，日志、配置、缓存、更新包统一放这里。
+pub fn data_dir() -> PathBuf {
+    exe_dir().join("data")
+}
+
+pub fn ensure_data_dir() -> PathBuf {
+    let dir = data_dir();
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
 pub fn config_path() -> PathBuf {
-    exe_dir().join("config.json")
+    data_dir().join("config.json")
+}
+
+pub fn list_path() -> PathBuf {
+    data_dir().join("list.json")
 }
 
 pub fn cache_path() -> PathBuf {
-    exe_dir().join("cache.json")
+    data_dir().join("cache.json")
+}
+
+pub fn log_dir() -> PathBuf {
+    data_dir().join("logs")
+}
+
+/// 远程曲目在线搜索到的歌词缓存目录（本地歌曲仍保存到歌曲同目录同名 .lrc）。
+pub fn lyrics_cache_dir() -> PathBuf {
+    data_dir().join("lyrics")
+}
+
+/// 旧版布局（配置文件与 data 文件夹同级放在 exe 目录）迁移到 `data/` 下。
+/// 仅在目标不存在时移动，失败时保留旧文件。
+pub fn migrate_legacy_layout() {
+    let exe = exe_dir();
+    let data = ensure_data_dir();
+    for name in ["config.json", "config.json.bak", "cache.json"] {
+        let old = exe.join(name);
+        let new = data.join(name);
+        if old.is_file() && !new.exists() {
+            if fs::rename(&old, &new).is_err() {
+                if fs::copy(&old, &new).is_ok() {
+                    let _ = fs::remove_file(&old);
+                }
+            }
+        }
+    }
+    for name in ["cache", "update"] {
+        let old = exe.join(name);
+        let new = data.join(name);
+        if old.is_dir() && !new.exists() && fs::rename(&old, &new).is_err() {
+            // 旧缓存目录移动失败时忽略，下次运行重新下载即可。
+        }
+    }
 }
 
 /// 规范化本地路径：统一用 `\` 分隔、合并重复分隔符、去掉末尾多余分隔符（保留盘符根和 UNC 前缀）。
@@ -153,7 +279,7 @@ pub fn normalize_local_path(raw: &str) -> String {
 
 /// 远程（WebDAV）曲目的本地播放缓存目录。
 pub fn audio_cache_dir() -> PathBuf {
-    exe_dir().join("cache")
+    data_dir().join("cache")
 }
 
 /// 限制缓存目录总大小：超过 `max_bytes` 时按最近修改时间删除最旧的文件（当前正在播放而无法删除的文件会被跳过）。
@@ -188,12 +314,72 @@ pub fn prune_audio_cache(dir: &Path, max_bytes: u64) {
     }
 }
 
+/// 读取播放数据 `data/list.json`，返回 (数据, 文件是否已存在且可解析)。
+pub fn load_list() -> (PlaylistFile, bool) {
+    let path = list_path();
+    let Ok(text) = fs::read_to_string(&path) else {
+        return (PlaylistFile::default(), false);
+    };
+    match serde_json::from_str::<PlaylistFile>(&text) {
+        Ok(mut l) => {
+            l.playlist.retain(|e| !e.path.trim().is_empty());
+            l.current = l.current.filter(|e| !e.path.trim().is_empty());
+            if !l.position.is_finite() || l.position < 0.0 {
+                l.position = 0.0;
+            }
+            (l, true)
+        }
+        Err(_) => (PlaylistFile::default(), false),
+    }
+}
+
+/// 先写临时文件再 rename 替换，避免写到一半崩溃把文件写坏。
+fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, text).map_err(|e| format!("写入 {} 失败：{e}", tmp.display()))?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("替换 {} 失败：{e}", path.display()));
+    }
+    Ok(())
+}
+
+pub fn save_list(list: &PlaylistFile) -> Result<(), String> {
+    ensure_data_dir();
+    let path = list_path();
+    let text = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
+    write_atomic(&path, &text)
+}
+
 /// 读取配置，返回 (配置, 文件是否已存在且可解析)。
+/// 旧版把 `play_mode`/`playlist` 存在 `config.json`，首次加载时迁移到 `data/list.json` 并从配置中删除。
 pub fn load() -> (AppConfig, bool) {
+    migrate_legacy_layout();
     let path = config_path();
     let Ok(text) = fs::read_to_string(&path) else {
         return (AppConfig::default(), false);
     };
+    let mut migrated_list = false;
+    if !list_path().exists()
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+        && (value.get("playlist").is_some() || value.get("play_mode").is_some())
+    {
+        let mut list = PlaylistFile::default();
+        if let Some(pl) = value.get("playlist")
+            && let Ok(p) = serde_json::from_value::<Vec<PlaylistEntry>>(pl.clone())
+        {
+            list.playlist = p;
+        }
+        if let Some(pm) = value.get("play_mode")
+            && let Ok(m) = serde_json::from_value::<PlayMode>(pm.clone())
+        {
+            list.play_mode = m;
+        }
+        match save_list(&list) {
+            Ok(()) => migrated_list = true,
+            Err(e) => crate::log::error(format!("迁移播放列表到 list.json 失败：{e}")),
+        }
+    }
     match serde_json::from_str::<AppConfig>(&text) {
         Ok(mut cfg) => {
             cfg.volume = cfg.volume.clamp(0.0, 1.0);
@@ -201,13 +387,57 @@ pub fn load() -> (AppConfig, bool) {
                 cfg.lyric_font_size = 48.0;
             }
             cfg.lyric_font_size = cfg.lyric_font_size.clamp(24.0, 120.0);
+            if !cfg.mid_lyric_font_size.is_finite() {
+                cfg.mid_lyric_font_size = 13.0;
+            }
+            cfg.mid_lyric_font_size = cfg.mid_lyric_font_size.clamp(10.0, 40.0);
+            if !cfg.dl_font_size.is_finite() {
+                cfg.dl_font_size = 34.0;
+            }
+            cfg.dl_font_size = cfg.dl_font_size.clamp(16.0, 96.0);
+            let schemes = crate::desklyrics::DL_SCHEMES.len();
+            if cfg.dl_scheme >= schemes {
+                cfg.dl_scheme = 0;
+            }
+            if cfg.dl_mode > 2 {
+                cfg.dl_mode = 0;
+            }
+            if cfg.dl_outline_scheme >= 4 {
+                cfg.dl_outline_scheme = 0;
+            }
+            cfg.dl_col_gap = cfg.dl_col_gap.clamp(0, 240);
+            // 全局快捷键：规范化字符串；空串保持禁用；同一组合键只保留首个绑定
+            let mut seen_hk: Vec<String> = Vec::new();
+            for field in [
+                &mut cfg.hk_play_pause,
+                &mut cfg.hk_desk_lyrics,
+                &mut cfg.hk_prev,
+                &mut cfg.hk_next,
+                &mut cfg.hk_panel,
+            ] {
+                let norm = crate::hotkeys::normalize_hotkey_str(field);
+                if norm.is_empty() || seen_hk.contains(&norm) {
+                    *field = String::new();
+                } else {
+                    seen_hk.push(norm.clone());
+                    *field = norm;
+                }
+            }
             cfg.update_mirror = cfg.update_mirror.trim().to_string();
+            cfg.lyric_search_proxy = cfg.lyric_search_proxy.trim().to_string();
+            cfg.last_pick_dir = normalize_local_path(&cfg.last_pick_dir);
             cfg.roots = cfg
                 .roots
                 .iter()
                 .map(|r| normalize_local_path(r))
                 .filter(|r| !r.is_empty())
                 .collect();
+            if migrated_list {
+                // 旧字段已迁入 list.json：重写 config.json 去掉它们，保持单一数据源。
+                if let Err(e) = save(&cfg) {
+                    crate::log::error(format!("迁移后重写 config.json 失败：{e}"));
+                }
+            }
             (cfg, true)
         }
         Err(_) => (AppConfig::default(), false),
@@ -215,6 +445,7 @@ pub fn load() -> (AppConfig, bool) {
 }
 
 pub fn save(cfg: &AppConfig) -> Result<(), String> {
+    ensure_data_dir();
     let path = config_path();
     let text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
     fs::write(&path, text).map_err(|e| format!("写入 {} 失败：{e}", path.display()))
