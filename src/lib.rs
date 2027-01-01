@@ -7,6 +7,7 @@ pub mod log;
 pub mod lrclib;
 pub mod lyrics;
 pub mod player;
+pub mod theme;
 pub mod updater;
 pub mod webdav;
 pub mod win;

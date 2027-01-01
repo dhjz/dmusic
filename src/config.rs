@@ -2,6 +2,7 @@
 //! （`data/config.json`、`data/list.json`、`data/cache.json`、`data/cache/`、`data/update/`、`data/logs/`）。
 //! `config.json` 只放设置；播放数据（播放列表 / 当前歌曲 / 播放模式）独立存 `list.json`。
 
+use crate::theme::ThemeMode;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -103,6 +104,8 @@ pub struct AppConfig {
     pub roots: Vec<String>,
     pub webdav: Vec<WebdavConfig>,
     pub volume: f32,
+    /// 主窗口主题：深色（默认）或白色（网易云式浅灰白）。
+    pub theme: ThemeMode,
     /// 预留：歌词在线补取（默认关闭，后续版本启用）。
     pub lyrics_online: bool,
     /// 关闭主窗口时最小化到托盘（音乐继续播放）。
@@ -164,6 +167,7 @@ impl Default for AppConfig {
             roots: Vec::new(),
             webdav: Vec::new(),
             volume: 0.8,
+            theme: ThemeMode::Dark,
             lyrics_online: false,
             close_to_tray: true,
             update_mirror: "https://x.199311.xyz/".to_string(),
@@ -511,6 +515,26 @@ mod tests {
         assert_eq!(f.playlist.len(), 1);
         assert!(f.playlists.is_empty());
         assert!(f.active_playlist.is_empty());
+    }
+
+    #[test]
+    fn old_config_without_theme_loads_dark() {
+        use super::AppConfig;
+        use crate::theme::ThemeMode;
+        // 旧版 config.json 没有 theme 字段：保持深色默认，不破坏老用户界面。
+        let old = r#"{"volume":0.5,"close_to_tray":false}"#;
+        let cfg: AppConfig = serde_json::from_str(old).unwrap();
+        assert_eq!(cfg.theme, ThemeMode::Dark);
+        assert_eq!(cfg.volume, 0.5);
+        assert!(!cfg.close_to_tray);
+
+        // 白色主题的写入/读回。
+        let mut cfg = AppConfig::default();
+        cfg.theme = ThemeMode::Light;
+        let text = serde_json::to_string(&cfg).unwrap();
+        assert!(text.contains("\"theme\":\"light\""));
+        let back: AppConfig = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.theme, ThemeMode::Light);
     }
 
     #[test]
