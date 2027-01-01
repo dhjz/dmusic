@@ -2094,6 +2094,25 @@ impl DMusic {
                         w.wake();
                     }
                 }
+                // 右侧面板显隐：固定 PanelRight 图标，点击隐藏/显示右栏（播放列表 + 封面信息）。
+                let right_shown = self.cfg.show_right_panel;
+                if ui
+                    .button("显示或隐藏右侧面板")
+                    .icon(IconName::PanelRight)
+                    .icon_only()
+                    .ghost()
+                    .tooltip(if right_shown {
+                        "隐藏右侧面板"
+                    } else {
+                        "显示右侧面板"
+                    })
+                    .clicked()
+                {
+                    self.cfg.show_right_panel = !self.cfg.show_right_panel;
+                    self.cfg_dirty = true;
+                    // 淡出/切换后补一帧，让 800ms 防抖保存把状态落盘（空闲时也能存住）。
+                    ui.request_repaint_after(Duration::from_millis(900));
+                }
                 // 主题切换：深色时显示太阳（点击变白），白色时显示月亮（点击变深）
                 let light = self.cfg.theme.is_light();
                 let theme_icon = if light { IconName::Moon } else { IconName::Sun };
@@ -3191,6 +3210,21 @@ impl DMusic {
                             .small()
                             .tooltip("添加到歌单、搜索替换歌词、打开所在目录")
                             .disabled(true);
+                    }
+                    // 右侧面板隐藏时，右栏的品质与文件大小以纯文本补在操作栏最右侧，点号分隔。
+                    if !self.cfg.show_right_panel
+                        && let Some(track) = cur.as_ref()
+                    {
+                        let mut parts: Vec<String> = Vec::new();
+                        if !track.quality.is_empty() {
+                            parts.push(track.quality.clone());
+                        }
+                        if track.size > 0 {
+                            parts.push(fmt_bytes(track.size));
+                        }
+                        if !parts.is_empty() {
+                            ui.text(parts.join(" · ")).text_sm().muted();
+                        }
                     }
                 });
 
@@ -5302,7 +5336,9 @@ impl App for DMusic {
                 ui.row().w_fill().h_fill().children(|ui| {
                     self.left_panel(ui);
                     self.center_panel(ui, h);
-                    self.right_panel(ui, h);
+                    if self.cfg.show_right_panel {
+                        self.right_panel(ui, h);
+                    }
                 });
             });
         }
