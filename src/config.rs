@@ -74,6 +74,14 @@ pub struct PlaylistEntry {
     pub path: String,
 }
 
+/// 用户自定义歌单：名称 + 按添加顺序保存的曲目条目（原始条目原样保留，显示时再解析到曲库）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlaylistDef {
+    pub name: String,
+    pub tracks: Vec<PlaylistEntry>,
+}
+
 /// 播放数据文件（`data/list.json`）：与设置分离，存播放列表、当前播放歌曲与播放模式。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -83,6 +91,10 @@ pub struct PlaylistFile {
     pub play_mode: PlayMode,
     /// 当前播放歌曲的播放进度（秒），退出/定时保存，启动恢复当前歌曲时续播。
     pub position: f64,
+    /// 用户自定义歌单；内置固定歌单「全部」不在此列。
+    pub playlists: Vec<PlaylistDef>,
+    /// 当前选中的歌单名称；空字符串表示内置「全部」。
+    pub active_playlist: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -322,14 +334,38 @@ pub fn load_list() -> (PlaylistFile, bool) {
     };
     match serde_json::from_str::<PlaylistFile>(&text) {
         Ok(mut l) => {
-            l.playlist.retain(|e| !e.path.trim().is_empty());
-            l.current = l.current.filter(|e| !e.path.trim().is_empty());
-            if !l.position.is_finite() || l.position < 0.0 {
-                l.position = 0.0;
-            }
+            sanitize_list(&mut l);
             (l, true)
         }
         Err(_) => (PlaylistFile::default(), false),
+    }
+}
+
+/// 清洗从磁盘读入的播放数据：剔除空条目、截断/去重歌单名、修正非法进度与失效的选中歌单。
+fn sanitize_list(l: &mut PlaylistFile) {
+    l.playlist.retain(|e| !e.path.trim().is_empty());
+    l.current = l.current.take().filter(|e| !e.path.trim().is_empty());
+    if !l.position.is_finite() || l.position < 0.0 {
+        l.position = 0.0;
+    }
+    // 歌单清洗：名称去空白并截到 10 字、跳过空名/「全部」/重名，清掉空路径条目。
+    let mut cleaned: Vec<PlaylistDef> = Vec::new();
+    for mut p in std::mem::take(&mut l.playlists) {
+        p.name = p.name.trim().chars().take(10).collect();
+        p.tracks.retain(|e| !e.path.trim().is_empty());
+        if p.name.is_empty()
+            || p.name == "全部"
+            || cleaned.iter().any(|q| q.name == p.name)
+        {
+            continue;
+        }
+        cleaned.push(p);
+    }
+    l.playlists = cleaned;
+    if !l.active_playlist.is_empty()
+        && !l.playlists.iter().any(|p| p.name == l.active_playlist)
+    {
+        l.active_playlist.clear();
     }
 }
 
@@ -465,5 +501,46 @@ mod tests {
         assert_eq!(normalize_local_path("C:\\"), "C:\\");
         assert_eq!(normalize_local_path("  D:\\a\\\\b  "), "D:\\a\\b");
         assert_eq!(normalize_local_path("//srv/share/a/"), "\\\\srv\\share\\a");
+    }
+
+    #[test]
+    fn old_list_json_loads_without_playlists() {
+        use super::PlaylistFile;
+        let old = r#"{"playlist":[{"source":"local:0","path":"C:\\a.flac"}],"current":null,"play_mode":"list_loop","position":1.5}"#;
+        let f: PlaylistFile = serde_json::from_str(old).unwrap();
+        assert_eq!(f.playlist.len(), 1);
+        assert!(f.playlists.is_empty());
+        assert!(f.active_playlist.is_empty());
+    }
+
+    #[test]
+    fn playlist_roundtrip_and_sanitize() {
+        use super::{PlaylistDef, PlaylistEntry, PlaylistFile, sanitize_list};
+        let mut f = PlaylistFile::default();
+        let e = |p: &str| PlaylistEntry {
+            source: "local:0".into(),
+            path: p.into(),
+        };
+        f.playlists = vec![
+            PlaylistDef { name: " 通勤 ".into(), tracks: vec![e("C:\\a.flac"), e("  ")] },
+            PlaylistDef { name: "全部".into(), tracks: vec![] },
+            PlaylistDef { name: "".into(), tracks: vec![] },
+            PlaylistDef { name: "一二三四五六七八九十多余".into(), tracks: vec![] },
+            PlaylistDef { name: "通勤".into(), tracks: vec![] },
+        ];
+        f.active_playlist = "不存在".into();
+        sanitize_list(&mut f);
+        assert_eq!(f.playlists.len(), 2);
+        assert_eq!(f.playlists[0].name, "通勤");
+        assert_eq!(f.playlists[0].tracks.len(), 1);
+        assert_eq!(f.playlists[1].name, "一二三四五六七八九十");
+        assert!(f.active_playlist.is_empty());
+
+        // 序列化后在磁盘上保留歌单与选中项，再读回一致。
+        f.active_playlist = "通勤".into();
+        let text = serde_json::to_string(&f).unwrap();
+        let back: PlaylistFile = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.playlists, f.playlists);
+        assert_eq!(back.active_playlist, "通勤");
     }
 }

@@ -73,6 +73,20 @@ const DIALOG_SETTINGS: &str = "settings";
 const DIALOG_PICK_ROOT: &str = "pick_root";
 const DIALOG_LYRIC_SEARCH: &str = "lyric_search";
 const DIALOG_EDIT_META: &str = "edit_meta";
+const DIALOG_DELETE_PLAYLIST: &str = "delete_playlist";
+/// 歌单名称最大字符数（中文/字母/数字都按 1 个字符计）。
+const PLAYLIST_NAME_MAX: usize = 10;
+/// 内置固定歌单「全部」的显示名（同样作为 `list.json` 中 `active_playlist` 的空串语义）。
+const ALL_PLAYLIST_LABEL: &str = "全部";
+
+/// 左栏歌曲行菜单（「⋯」）里的一项动作；`li` 为该曲在 `library` 中的下标。
+enum SongMenuAction {
+    AddToPlaylist { li: usize, pl: String },
+    RemoveFromPlaylist { li: usize, pl: String },
+    NewPlaylist { li: usize },
+    LyricSearch { li: usize },
+    OpenDir { li: usize },
+}
 
 /// 在线歌词搜索后台结果。
 enum LyricSearchMsg {
@@ -185,6 +199,8 @@ pub struct DMusic {
     search_focused: bool,
     /// 左栏曲库列表「定位正在播放」待执行（点击后在本帧或下一帧把当前歌曲滚到视口正中）。
     lib_locate_pending: bool,
+    /// 右栏播放列表「定位正在播放」待执行。
+    pl_locate_pending: bool,
     /// 左栏曲库列表最近一次单击：(曲目 id, 点击时间)。用于区分单击（不播放）与双击（播放）。
     last_lib_click: Option<(u64, Instant)>,
     /// 右栏播放列表最近一次单击：(曲目 id, 点击时间)。同样双击才播放。
@@ -230,6 +246,24 @@ pub struct DMusic {
     last_pos_save: Instant,
     /// 播放数据（独立文件 `data/list.json`）：播放列表、当前歌曲、播放模式，与设置分离。
     list: config::PlaylistFile,
+    // ---- 歌单 ----
+    /// 歌单栏「新建」内联输入是否展开。
+    pl_new_active: bool,
+    pl_new_name: String,
+    /// 从歌曲菜单「新建歌单…」创建后需要自动加入的曲目 id。
+    pl_new_add_track: Option<u64>,
+    /// 新建输入是否曾获得焦点（用于失焦取消）。
+    pl_new_had_focus: bool,
+    /// 歌单栏新建输入本帧是否持有键盘焦点（用于屏蔽 Space 播放/暂停快捷键）。
+    pl_input_focused: bool,
+    /// 待确认删除的歌单名称（删除确认弹窗）。
+    pl_delete: Option<String>,
+    /// 歌单栏上一帧悬停的歌单键（用于显示删除按钮）；空串表示「全部」。
+    pl_hover: Option<String>,
+    /// 歌单栏最近一次单击：(歌单键, 时间)，用于区分单击选中与双击播放。
+    last_pl_row_click: Option<(String, Instant)>,
+    /// 右栏播放队列最近一次由哪个歌单载入（空串=全部；None=未标记来源）。
+    queue_source: Option<String>,
 }
 
 impl DMusic {
@@ -285,6 +319,7 @@ impl DMusic {
             lyric_search_token: 0,
             search_focused: false,
             lib_locate_pending: false,
+            pl_locate_pending: false,
             last_lib_click: None,
             last_pl_click: None,
             desk_measured: (0.0, 0.0),
@@ -336,6 +371,15 @@ impl DMusic {
             last_cfg_save: Instant::now(),
             last_pos_save: Instant::now(),
             list,
+            pl_new_active: false,
+            pl_new_name: String::new(),
+            pl_new_add_track: None,
+            pl_new_had_focus: false,
+            pl_input_focused: false,
+            pl_delete: None,
+            pl_hover: None,
+            last_pl_row_click: None,
+            queue_source: None,
         };
         app.rebuild_sources();
         config::prune_audio_cache(&config::audio_cache_dir(), AUDIO_CACHE_MAX);
@@ -409,30 +453,10 @@ impl DMusic {
     }
 
     fn filtered(&self) -> Vec<usize> {
-        let terms: Vec<String> = self
-            .query
-            .split_whitespace()
-            .map(|s| s.to_lowercase())
-            .collect();
+        let terms = self.query_terms();
         let src = self.source_filter;
-        self.library
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| {
-                if src != 0 && self.track_source_id(t) != src {
-                    return false;
-                }
-                if terms.is_empty() {
-                    return true;
-                }
-                let hay = format!(
-                    "{} {} {} {} {}",
-                    t.title, t.artist, t.album, t.file_name, t.dir_name
-                )
-                .to_lowercase();
-                terms.iter().all(|w| hay.contains(w))
-            })
-            .map(|(i, _)| i)
+        (0..self.library.len())
+            .filter(|&i| self.track_visible(i, &terms, src))
             .collect()
     }
 
@@ -827,16 +851,21 @@ impl DMusic {
         let Some(cur) = self.current else {
             return;
         };
-        let Some(&li) = self.lib_index.get(&cur) else {
+        self.open_lyric_search_for(ui, cur);
+    }
+
+    /// 对指定曲目打开歌词搜索弹窗（不要求它是当前播放曲；保存后若正在播放该曲会同步刷新歌词）。
+    fn open_lyric_search_for(&mut self, ui: &mut Ui<'_>, tid: u64) {
+        let Some(&li) = self.lib_index.get(&tid) else {
             return;
         };
         if self.lyric_full {
             self.set_lyric_full(false);
         }
         let track = self.library[li].clone();
-        self.lyric_search_track = Some(cur);
+        self.lyric_search_track = Some(tid);
         self.lyric_search_token = self.lyric_search_token.wrapping_add(1);
-        if let Some(cached) = self.lyric_search_cache.get(&cur).cloned() {
+        if let Some(cached) = self.lyric_search_cache.get(&tid).cloned() {
             self.lyric_search_query = cached.query;
             self.lyric_search_results = cached.results;
             self.lyric_search_selected = cached.selected;
@@ -1073,39 +1102,274 @@ impl DMusic {
     }
 
     // -----------------------------------------------------------------------
-    // 播放控制
+    // 歌单
 
-    fn add_to_playlist(&mut self, li: usize) {
-        let Some(track) = self.library.get(li) else {
-            return;
-        };
-        let id = track.id;
-        let title = track.title.clone();
-        if self.playlist.contains(&id) {
-            self.toasts.push(format!("已在播放列表中：{title}"));
-            return;
+    /// 歌单键：空串 = 内置固定歌单「全部」，其余 = 自定义歌单名。
+    fn playlist_display_name(key: &str) -> &str {
+        if key.is_empty() {
+            ALL_PLAYLIST_LABEL
+        } else {
+            key
         }
-        self.playlist.push(id);
-        self.persist_playlist();
-        self.toasts.push(format!("已加入播放列表：{title}"));
     }
 
-    fn play_now(&mut self, li: usize) {
-        let Some(track) = self.library.get(li) else {
+    /// 把歌曲原始条目解析为曲库下标（条目不在曲库中时返回 None；原始条目本身不动）。
+    fn entry_track_idx(&self, e: &config::PlaylistEntry) -> Option<usize> {
+        let id = library::track_id(&e.source, &e.path);
+        self.lib_index.get(&id).copied().filter(|&i| {
+            let t = &self.library[i];
+            t.source_key == e.source && t.path == e.path
+        })
+    }
+
+    /// 判断曲目是否已在指定自定义歌单中。
+    fn playlist_has_track(&self, pl: &str, track_id: u64) -> bool {
+        self.list
+            .playlists
+            .iter()
+            .find(|p| p.name == pl)
+            .is_some_and(|p| {
+                p.tracks
+                    .iter()
+                    .any(|e| library::track_id(&e.source, &e.path) == track_id)
+            })
+    }
+
+    fn query_terms(&self) -> Vec<String> {
+        self.query
+            .split_whitespace()
+            .map(|s| s.to_lowercase())
+            .collect()
+    }
+
+    /// 单曲是否通过顶部搜索词与音源筛选。
+    fn track_visible(&self, i: usize, terms: &[String], src: usize) -> bool {
+        let Some(t) = self.library.get(i) else {
+            return false;
+        };
+        if src != 0 && self.track_source_id(t) != src {
+            return false;
+        }
+        if terms.is_empty() {
+            return true;
+        }
+        let hay = format!(
+            "{} {} {} {} {}",
+            t.title, t.artist, t.album, t.file_name, t.dir_name
+        )
+        .to_lowercase();
+        terms.iter().all(|w| hay.contains(w))
+    }
+
+    /// 当前选中歌单在左侧列表里的可见曲目（曲库下标），已应用顶部搜索词与音源筛选。
+    fn active_visible(&self) -> Vec<usize> {
+        let key = self.active_playlist_key();
+        if key.is_empty() {
+            return self.filtered();
+        }
+        let terms = self.query_terms();
+        let src = self.source_filter;
+        let Some(p) = self.list.playlists.iter().find(|p| p.name == key) else {
+            return Vec::new();
+        };
+        let mut out: Vec<usize> = Vec::new();
+        for e in &p.tracks {
+            if let Some(i) = self.entry_track_idx(e)
+                && self.track_visible(i, &terms, src)
+                && !out.contains(&i)
+            {
+                out.push(i);
+            }
+        }
+        out
+    }
+
+    fn active_playlist_key(&self) -> &str {
+        &self.list.active_playlist
+    }
+
+    /// 某歌单在曲库中能解析到的完整曲目 id 列表（按歌单顺序；「全部」= 整个曲库顺序）。
+    /// 不受顶部搜索词 / 音源筛选影响，用于「双击歌单 / 歌单内歌曲」时整体替换播放队列。
+    fn playlist_track_ids(&self, key: &str) -> Vec<u64> {
+        if key.is_empty() {
+            return self.library.iter().map(|t| t.id).collect();
+        }
+        let Some(p) = self.list.playlists.iter().find(|p| p.name == key) else {
+            return Vec::new();
+        };
+        let mut out: Vec<u64> = Vec::new();
+        for e in &p.tracks {
+            if let Some(i) = self.entry_track_idx(e) {
+                let id = self.library[i].id;
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
+        out
+    }
+
+    /// 单击歌单栏条目：只切换左侧歌曲列表，不影响正在播放的队列。
+    fn select_playlist(&mut self, key: &str) {
+        if self.list.active_playlist != key {
+            self.list.active_playlist = key.to_string();
+            self.last_pl_row_click = None;
+            self.save_list_data();
+        }
+    }
+
+    /// 双击歌单或双击歌单内歌曲：用该歌单完整曲目替换播放队列并从 `start_id`（缺省第一首）开播；
+    /// 右侧「播放列表」随之变成该歌单列表。
+    fn play_from_playlist(&mut self, key: &str, start_id: Option<u64>) {
+        let ids = self.playlist_track_ids(key);
+        let label = Self::playlist_display_name(key).to_string();
+        if ids.is_empty() {
+            let msg = if key.is_empty() {
+                "曲库是空的，无法播放".to_string()
+            } else {
+                format!("歌单「{label}」里没有可播放的歌曲")
+            };
+            self.toasts.push(msg);
+            return;
+        }
+        self.playlist = ids;
+        self.persist_playlist();
+        self.queue_source = Some(key.to_string());
+        let start = start_id
+            .filter(|id| self.playlist.contains(id))
+            .unwrap_or(self.playlist[0]);
+        self.start_track(start);
+    }
+
+    /// 新建自定义歌单（校验空名 / 10 字上限 / 保留名「全部」/ 重名）。
+    fn create_playlist(&mut self, raw: &str, add_track: Option<u64>) -> bool {
+        let name = raw.trim();
+        if name.is_empty() {
+            self.toasts.push("歌单名称不能为空".into());
+            return false;
+        }
+        if name.chars().count() > PLAYLIST_NAME_MAX {
+            self.toasts
+                .push(format!("歌单名称最多 {PLAYLIST_NAME_MAX} 个字"));
+            return false;
+        }
+        if name == ALL_PLAYLIST_LABEL {
+            self.toasts
+                .push(format!("「{ALL_PLAYLIST_LABEL}」是固定歌单，不能作为自定义歌单名称"));
+            return false;
+        }
+        if self.list.playlists.iter().any(|p| p.name == name) {
+            self.toasts.push(format!("已存在同名歌单：{name}"));
+            return false;
+        }
+        let mut tracks = Vec::new();
+        if let Some(tid) = add_track
+            && let Some(&i) = self.lib_index.get(&tid)
+        {
+            tracks.push(self.library[i].playlist_entry());
+        }
+        self.list.playlists.push(config::PlaylistDef {
+            name: name.to_string(),
+            tracks,
+        });
+        self.save_list_data();
+        self.toasts.push(format!("已新建歌单：{name}"));
+        true
+    }
+
+    /// 删除自定义歌单：只删歌单本身，不动曲库和当前播放队列。
+    fn delete_playlist(&mut self, name: &str) {
+        let Some(pos) = self.list.playlists.iter().position(|p| p.name == name) else {
             return;
         };
-        let id = track.id;
-        if !self.playlist.contains(&id) {
-            let pos = self
-                .current
-                .and_then(|c| self.playlist.iter().position(|x| *x == c))
-                .map(|p| p + 1)
-                .unwrap_or(self.playlist.len());
-            let pos = pos.min(self.playlist.len());
-            self.playlist.insert(pos, id);
-            self.persist_playlist();
+        self.list.playlists.remove(pos);
+        if self.list.active_playlist == name {
+            self.list.active_playlist.clear();
         }
-        self.start_track(id);
+        if self.queue_source.as_deref() == Some(name) {
+            self.queue_source = None;
+        }
+        if self.pl_hover.as_deref() == Some(name) {
+            self.pl_hover = None;
+        }
+        self.last_pl_row_click = None;
+        self.save_list_data();
+        self.toasts.push(format!("已删除歌单：{name}"));
+    }
+
+    fn add_track_to_playlist(&mut self, pl: &str, track_id: u64) {
+        let Some(&i) = self.lib_index.get(&track_id) else {
+            return;
+        };
+        let title = self.library[i].title.clone();
+        if self.playlist_has_track(pl, track_id) {
+            self.toasts.push(format!("已在歌单「{pl}」中：{title}"));
+            return;
+        }
+        let entry = self.library[i].playlist_entry();
+        let Some(p) = self.list.playlists.iter_mut().find(|p| p.name == pl) else {
+            self.toasts.push(format!("歌单不存在：{pl}"));
+            return;
+        };
+        p.tracks.push(entry);
+        self.save_list_data();
+        self.toasts.push(format!("已添加到歌单「{pl}」：{title}"));
+    }
+
+    fn remove_track_from_playlist(&mut self, pl: &str, track_id: u64) {
+        let Some(&i) = self.lib_index.get(&track_id) else {
+            return;
+        };
+        let title = self.library[i].title.clone();
+        let Some(p) = self.list.playlists.iter_mut().find(|p| p.name == pl) else {
+            return;
+        };
+        let before = p.tracks.len();
+        p.tracks
+            .retain(|e| library::track_id(&e.source, &e.path) != track_id);
+        if p.tracks.len() != before {
+            self.save_list_data();
+            self.toasts.push(format!("已从歌单「{pl}」移除：{title}"));
+        }
+    }
+
+    fn run_song_menu_action(&mut self, act: SongMenuAction, ui: &mut Ui<'_>) {
+        match act {
+            SongMenuAction::AddToPlaylist { li, pl } => {
+                if let Some(t) = self.library.get(li) {
+                    let id = t.id;
+                    self.add_track_to_playlist(&pl, id);
+                }
+            }
+            SongMenuAction::RemoveFromPlaylist { li, pl } => {
+                if let Some(t) = self.library.get(li) {
+                    let id = t.id;
+                    self.remove_track_from_playlist(&pl, id);
+                }
+            }
+            SongMenuAction::NewPlaylist { li } => {
+                if let Some(t) = self.library.get(li) {
+                    self.pl_new_add_track = Some(t.id);
+                    self.pl_new_name.clear();
+                    self.pl_new_active = true;
+                    self.pl_new_had_focus = false;
+                    self.toasts.push("请输入新歌单名称（≤10字）".into());
+                }
+            }
+            SongMenuAction::LyricSearch { li } => {
+                if let Some(t) = self.library.get(li) {
+                    let id = t.id;
+                    self.open_lyric_search_for(ui, id);
+                }
+            }
+            SongMenuAction::OpenDir { li } => {
+                if let Some(t) = self.library.get(li)
+                    && matches!(t.source, SourceRef::Local(_))
+                {
+                    win::reveal_in_explorer(&t.path);
+                }
+            }
+        }
     }
 
     fn start_track(&mut self, id: u64) {
@@ -1455,6 +1719,7 @@ impl DMusic {
 
     fn clear_playlist(&mut self) {
         self.playlist.clear();
+        self.queue_source = None;
         self.persist_playlist();
     }
 
@@ -1720,7 +1985,7 @@ impl DMusic {
                 ui.select(&mut self.source_filter, &self.source_opts)
                     .w(196)
                     .tooltip("数据源");
-                let count = self.filtered().len();
+                let count = self.active_visible().len();
                 ui.text(format!("{count} 首")).muted().text_sm();
                 ui.spacer();
                 if self.scanning {
@@ -1911,8 +2176,236 @@ impl DMusic {
 
     fn left_panel(&mut self, ui: &mut Ui<'_>) {
         let t = ui.theme();
-        let visible = self.filtered();
+        ui.row()
+            .w(450)
+            .h_fill()
+            .bg(t.surface)
+            .border_r(1, t.border)
+            .children(|ui| {
+                self.playlist_rail(ui);
+                self.song_list_pane(ui);
+            });
+    }
+
+    /// 左栏歌单栏（宽 150）：固定「全部」+ 自定义歌单 + 内联新建输入。
+    /// 单击只切换左侧歌曲列表，不影响播放队列；双击歌单才用整单替换右侧播放队列并播放。
+    fn playlist_rail(&mut self, ui: &mut Ui<'_>) {
+        let t = ui.theme();
+        let rail_bg = t.background.mix(t.surface, 0.45);
+        let rail_border = t.border;
+        let mut select: Option<String> = None;
+        let mut play: Option<String> = None;
+        let mut del: Option<String> = None;
+        let mut create = false;
+        let mut cancel_new = false;
+        let mut hovered_now: Option<String> = None;
+        self.pl_input_focused = false;
+
+        ui.column()
+            .w(150)
+            .h_fill()
+            .bg(rail_bg)
+            .border_r(1, rail_border)
+            .children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .px(10)
+                    .pt(10)
+                    .pb(6)
+                    .gap(4)
+                    .items_center()
+                    .children(|ui| {
+                        ui.text("歌单").font_semibold();
+                        ui.spacer();
+                        if ui
+                            .button("新建歌单")
+                            .icon(IconName::Plus)
+                            .icon_only()
+                            .ghost()
+                            .small()
+                            .tooltip("新建歌单（最多 10 个字）")
+                            .clicked()
+                        {
+                            self.pl_new_active = true;
+                            self.pl_new_name.clear();
+                            self.pl_new_add_track = None;
+                            self.pl_new_had_focus = false;
+                        }
+                    });
+
+                // 新建歌单：内联输入（Enter 确认，失焦取消）
+                if self.pl_new_active {
+                    ui.container(Style::column().w_fill().px(8).pb(6)).children(|ui| {
+                        let resp = ui
+                            .text_input(&mut self.pl_new_name)
+                            .placeholder("歌单名称")
+                            .max_length(PLAYLIST_NAME_MAX)
+                            .counter()
+                            .small()
+                            .autofocus()
+                            .w_fill()
+                            .response();
+                        if resp.focused() {
+                            self.pl_new_had_focus = true;
+                            self.pl_input_focused = true;
+                        }
+                        if resp.submitted() {
+                            create = true;
+                        } else if self.pl_new_had_focus && resp.lost_focus() {
+                            cancel_new = true;
+                        }
+                    });
+                }
+
+                let active = self.list.active_playlist.clone();
+                let hover = self.pl_hover.clone();
+                let rows: Vec<(String, String)> = {
+                    let mut v = Vec::with_capacity(self.list.playlists.len() + 1);
+                    v.push((String::new(), ALL_PLAYLIST_LABEL.to_string()));
+                    for p in &self.list.playlists {
+                        v.push((p.name.clone(), p.name.clone()));
+                    }
+                    v
+                };
+
+                ui.scroll().w_fill().h_fill().children(|ui| {
+                    ui.column().w_fill().gap(2).px(6).children(|ui| {
+                        for (key, label) in &rows {
+                            let is_sel = active == *key;
+                            let is_hover = hover.as_deref() == Some(key.as_str());
+                            let row = ui
+                                .row()
+                                .w_fill()
+                                .h(34)
+                                .px(8)
+                                .gap(6)
+                                .rounded(6.0)
+                                .items_center()
+                                .hover(|s| s.bg(t.background.mix(t.foreground, 0.07)));
+                            let row = if is_sel { row.bg(t.accent.alpha(0.18)) } else { row };
+                            let (del_clicked, resp) = row.children_with_response(|ui| {
+                                ui.icon(IconName::List)
+                                    .size(14)
+                                    .text_color(if is_sel { t.accent } else { t.muted_foreground });
+                                ui.text(label.clone())
+                                    .text_sm()
+                                    .truncate()
+                                    .w_fill()
+                                    .text_color(if is_sel { t.accent } else { t.foreground });
+                                // 删除按钮仅在鼠标悬停（上一帧）时显示，避免长期占用 150px 宽度。
+                                if is_hover && !key.is_empty() {
+                                    ui.button("删除歌单")
+                                        .icon(IconName::Close)
+                                        .icon_only()
+                                        .ghost()
+                                        .small()
+                                        .tooltip("删除歌单")
+                                        .clicked()
+                                } else {
+                                    false
+                                }
+                            });
+                            if resp.hovered() {
+                                hovered_now = Some(key.clone());
+                            }
+                            if del_clicked {
+                                del = Some(key.clone());
+                            } else if resp.clicked() {
+                                let now = Instant::now();
+                                let is_double = self
+                                    .last_pl_row_click
+                                    .as_ref()
+                                    .map(|(k, at)| {
+                                        k == key
+                                            && now.duration_since(*at) <= Duration::from_millis(500)
+                                    })
+                                    .unwrap_or(false);
+                                if is_double {
+                                    self.last_pl_row_click = None;
+                                    play = Some(key.clone());
+                                } else {
+                                    self.last_pl_row_click = Some((key.clone(), now));
+                                }
+                                select = Some(key.clone());
+                            }
+                        }
+                    });
+                });
+            });
+
+        // 新建输入：确认 / 取消
+        if create {
+            let name = self.pl_new_name.trim().to_string();
+            let add = self.pl_new_add_track;
+            if self.create_playlist(&name, add) {
+                self.pl_new_add_track = None;
+                self.pl_new_active = false;
+                self.pl_new_name.clear();
+                self.pl_new_had_focus = false;
+                self.select_playlist(&name);
+            }
+        } else if cancel_new {
+            self.pl_new_active = false;
+            self.pl_new_name.clear();
+            self.pl_new_add_track = None;
+            self.pl_new_had_focus = false;
+        }
+        // 单击选中 / 双击播放该歌单
+        if let Some(name) = select {
+            let from_double = play.as_deref() == Some(name.as_str());
+            self.select_playlist(&name);
+            if from_double {
+                self.play_from_playlist(&name, None);
+            }
+        }
+        if let Some(name) = del {
+            self.pl_delete = Some(name);
+            ui.open_dialog(DIALOG_DELETE_PLAYLIST);
+        }
+        if hovered_now != self.pl_hover {
+            self.pl_hover = hovered_now;
+            ui.request_repaint();
+        }
+    }
+
+    /// 删除歌单确认框（危险操作，需二次确认）。
+    fn delete_playlist_dialog(&mut self, ui: &mut Ui<'_>) {
+        let Some(name) = self.pl_delete.clone() else {
+            return;
+        };
+        let confirmed = ui
+            .alert_dialog(DIALOG_DELETE_PLAYLIST, format!("删除歌单「{name}」？"))
+            .description("仅删除歌单本身，不会删除歌曲文件，也不影响正在播放的列表。")
+            .confirm("删除")
+            .cancel("取消")
+            .danger()
+            .confirmed();
+        if confirmed {
+            self.delete_playlist(&name);
+            self.pl_delete = None;
+        } else if !ui.is_dialog_open(DIALOG_DELETE_PLAYLIST) {
+            self.pl_delete = None;
+        }
+    }
+
+    /// 左栏歌曲列表（宽 300）：显示当前选中歌单（或「全部」）的曲目。
+    fn song_list_pane(&mut self, ui: &mut Ui<'_>) {
+        let t = ui.theme();
+        let visible = self.active_visible();
         let stripe = t.background.mix(t.foreground, 0.03);
+        let active_key = self.list.active_playlist.clone();
+        let active_name = Self::playlist_display_name(&active_key).to_string();
+        let in_custom_pl = !active_key.is_empty();
+        let pl_entries = if in_custom_pl {
+            self.list
+                .playlists
+                .iter()
+                .find(|p| p.name == active_key)
+                .map(|p| p.tracks.len())
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let src_label = self
             .source_opts
             .iter()
@@ -1924,23 +2417,23 @@ impl DMusic {
             .is_some_and(|id| visible.iter().any(|&li| self.library[li].id == id));
 
         ui.column()
-            .w(348)
+            .fill()
             .h_fill()
-            .bg(t.surface)
-            .border_r(1, t.border)
             .children(|ui| {
                 ui.row()
                     .w_fill()
-                    .px(16)
+                    .px(14)
                     .py(10)
                     .gap(8)
                     .items_center()
                     .children(|ui| {
-                        ui.text("曲库").font_semibold();
-                        ui.text(format!("{} 首 · {}", visible.len(), src_label))
-                            .muted()
-                            .text_sm()
-                            .truncate();
+                        ui.text(active_name).font_semibold().truncate();
+                        let sub = if in_custom_pl {
+                            format!("{} 首", visible.len())
+                        } else {
+                            format!("{} 首 · {}", visible.len(), src_label)
+                        };
+                        ui.text(sub).muted().text_sm().truncate();
                         ui.spacer();
                         if ui
                             .button("定位正在播放")
@@ -1987,28 +2480,86 @@ impl DMusic {
                             }
                         });
                 } else if visible.is_empty() {
-                    ui.column()
-                        .fill()
-                        .items_center()
-                        .justify_center()
-                        .gap(8)
-                        .children(|ui| {
-                            ui.icon(IconName::Search)
-                                .size(30)
-                                .text_color(t.muted_foreground);
-                            ui.text("没有匹配的歌曲").muted();
-                            if !self.query.is_empty() && ui.button("清空搜索").small().outline().clicked() {
-                                self.query.clear();
-                            }
-                        });
+                    if in_custom_pl && pl_entries == 0 {
+                        // 自定义歌单还没有任何歌曲
+                        ui.column()
+                            .fill()
+                            .items_center()
+                            .justify_center()
+                            .gap(8)
+                            .px(20)
+                            .children(|ui| {
+                                ui.icon(IconName::List)
+                                    .size(30)
+                                    .text_color(t.muted_foreground);
+                                ui.text("这个歌单还是空的")
+                                    .muted()
+                                    .text_align(Align::Center);
+                                ui.text("在「全部」里点歌曲右侧的 ⋯，选择「添加到歌单」")
+                                    .muted()
+                                    .text_sm()
+                                    .text_align(Align::Center);
+                            });
+                    } else if in_custom_pl
+                        && self.query.trim().is_empty()
+                        && self.source_filter == 0
+                    {
+                        // 歌单有记录，但歌曲当前都不在曲库（文件被移走 / 数据源离线）
+                        ui.column()
+                            .fill()
+                            .items_center()
+                            .justify_center()
+                            .gap(8)
+                            .px(20)
+                            .children(|ui| {
+                                ui.icon(IconName::MusicNote)
+                                    .size(30)
+                                    .text_color(t.muted_foreground);
+                                ui.text("歌单里的歌曲暂不可用").muted();
+                                ui.text("可能文件被移动，或对应的数据源尚未扫描完成")
+                                    .muted()
+                                    .text_sm()
+                                    .text_align(Align::Center);
+                            });
+                    } else {
+                        ui.column()
+                            .fill()
+                            .items_center()
+                            .justify_center()
+                            .gap(8)
+                            .children(|ui| {
+                                ui.icon(IconName::Search)
+                                    .size(30)
+                                    .text_color(t.muted_foreground);
+                                ui.text("没有匹配的歌曲").muted();
+                                if !self.query.is_empty() && ui.button("清空搜索").small().outline().clicked() {
+                                    self.query.clear();
+                                }
+                            });
+                    }
                 } else {
                     let mut click_play: Option<usize> = None;
-                    let mut click_add: Option<usize> = None;
+                    let mut menu_act: Option<SongMenuAction> = None;
                     let current = self.current;
                     let list_resp = ui.list(visible.len()).row_height(58).fill().show(|ui, row| {
                         let li = visible[row];
-                        let track = &self.library[li];
-                        let is_cur = current == Some(track.id);
+                        let (track_id, title, sub, fmt, has_lyrics, is_local, dur_txt) = {
+                            let track = &self.library[li];
+                            (
+                                track.id,
+                                track.title.clone(),
+                                track.subtitle(),
+                                track.format.clone(),
+                                !matches!(track.lyrics, LyricsSource::None),
+                                matches!(track.source, SourceRef::Local(_)),
+                                if track.duration > 0.0 {
+                                    fmt_time(track.duration)
+                                } else {
+                                    String::new()
+                                },
+                            )
+                        };
+                        let is_cur = current == Some(track_id);
                         let bg = if is_cur {
                             t.background.mix(t.accent, 0.16)
                         } else if row % 2 == 1 {
@@ -2017,103 +2568,180 @@ impl DMusic {
                             t.surface
                         };
                         let num = format!("{}", row + 1);
-                        let title = track.title.clone();
-                        let sub = track.subtitle();
-                        let fmt = track.format.clone();
-                        let has_lyrics = !matches!(track.lyrics, LyricsSource::None);
-                        let (plus_clicked, resp) = ui
+                        let added: Vec<(String, bool)> = self
+                            .list
+                            .playlists
+                            .iter()
+                            .map(|p| (p.name.clone(), self.playlist_has_track(&p.name, track_id)))
+                            .collect();
+                        let (more_pressed, resp) = ui
                             .row()
                             .w_fill()
                             .h_fill()
-                            .px(12)
-                            .gap(10)
+                            .px(10)
+                            .gap(8)
                             .items_center()
                             .bg(bg)
                             .hover(|s| s.bg(t.background.mix(t.foreground, 0.06)))
                             .children_with_response(|ui| {
-                                ui.container(
-                                    Style::row()
-                                        .size(34, 34)
-                                        .rounded(999.0)
-                                        .items_center()
-                                        .justify_center()
-                                        .bg(if is_cur {
-                                            t.accent
+                                // 序号去掉圆形底、缩小并靠左，给歌名腾出宽度。
+                                ui.container(Style::row().w(20).items_center().justify_center())
+                                    .children(|ui| {
+                                        if is_cur {
+                                            ui.icon(IconName::Music)
+                                                .size(14)
+                                                .text_color(t.accent);
                                         } else {
-                                            t.background.mix(t.foreground, 0.08)
-                                        }),
-                                )
-                                .children(|ui| {
-                                    if is_cur {
-                                        ui.icon(IconName::Music)
-                                            .size(16)
-                                            .text_color(t.accent_foreground);
-                                    } else {
-                                        ui.text(num).text_sm().muted();
-                                    }
-                                });
+                                            ui.text(num)
+                                                .text_size(11.5)
+                                                .text_color(t.muted_foreground);
+                                        }
+                                    });
                                 ui.column()
                                     .fill()
                                     .gap(2)
                                     .justify_center()
                                     .children(|ui| {
-                                        ui.text(title)
-                                            .font_medium()
-                                            .text_color(if is_cur { t.accent } else { t.foreground })
-                                            .truncate()
-                                            .w_fill();
-                                        if !sub.is_empty() || has_lyrics {
-                                            ui.row()
-                                                .w_fill()
-                                                .gap(5)
-                                                .items_center()
-                                                .children(|ui| {
-                                                    if !sub.is_empty() {
-                                                        ui.text(sub)
-                                                            .text_sm()
-                                                            .muted()
-                                                            .truncate()
-                                                            .w_fill();
-                                                    }
-                                                    if has_lyrics {
-                                                        ui.container(
-                                                            Style::row()
-                                                                .px(4)
-                                                                .py(0)
-                                                                .rounded(3.0)
-                                                                .bg(t.accent.alpha(0.18)),
-                                                        )
-                                                        .children(|ui| {
-                                                            ui.text("词")
-                                                                .text_size(9.5)
-                                                                .font_medium()
-                                                                .text_color(t.accent);
-                                                        });
-                                                    }
-                                                });
-                                        }
+                                        ui.row()
+                                            .w_fill()
+                                            .gap(6)
+                                            .items_center()
+                                            .children(|ui| {
+                                                ui.text(title)
+                                                    .font_medium()
+                                                    .text_color(if is_cur {
+                                                        t.accent
+                                                    } else {
+                                                        t.foreground
+                                                    })
+                                                    .truncate()
+                                                    .w_fill();
+                                                if !dur_txt.is_empty() {
+                                                    ui.text(dur_txt)
+                                                        .text_size(11.5)
+                                                        .text_color(t.muted_foreground);
+                                                }
+                                            });
+                                        ui.row()
+                                            .w_fill()
+                                            .gap(5)
+                                            .items_center()
+                                            .children(|ui| {
+                                                if !sub.is_empty() {
+                                                    ui.text(sub)
+                                                        .text_sm()
+                                                        .muted()
+                                                        .truncate()
+                                                        .w_fill();
+                                                } else {
+                                                    ui.spacer();
+                                                }
+                                                // 品质徽标（FLAC / MP3 等）放在第二排，紧挨「词」徽标。
+                                                if !fmt.is_empty() {
+                                                    ui.container(
+                                                        Style::row()
+                                                            .px(6)
+                                                            .py(2)
+                                                            .rounded(4.0)
+                                                            .bg(t.background.mix(t.foreground, 0.07)),
+                                                    )
+                                                    .children(|ui| {
+                                                        ui.text(fmt.clone()).text_sm().muted();
+                                                    });
+                                                }
+                                                if has_lyrics {
+                                                    ui.container(
+                                                        Style::row()
+                                                            .px(4)
+                                                            .py(0)
+                                                            .rounded(3.0)
+                                                            .bg(t.accent.alpha(0.18)),
+                                                    )
+                                                    .children(|ui| {
+                                                        ui.text("词")
+                                                            .text_size(9.5)
+                                                            .font_medium()
+                                                            .text_color(t.accent);
+                                                    });
+                                                }
+                                            });
                                     });
-                                ui.container(
-                                    Style::row()
-                                        .px(6)
-                                        .py(2)
-                                        .rounded(4.0)
-                                        .bg(t.background.mix(t.foreground, 0.07)),
-                                )
-                                .children(|ui| {
-                                    ui.text(fmt).text_sm().muted();
-                                });
-                                ui.button("加入播放列表")
-                                    .icon(IconName::Plus)
+                                // 原「+」改为菜单按钮：添加到歌单 / 从歌单移除 / 搜索替换歌词 / 打开所在目录
+                                let more_resp = ui
+                                    .button("歌曲菜单")
+                                    .icon(IconName::More)
                                     .icon_only()
                                     .ghost()
                                     .small()
-                                    .tooltip("加入播放列表")
-                                    .clicked()
+                                    .tooltip("添加到歌单、搜索替换歌词、打开所在目录")
+                                    .response();
+                                let more_pressed = more_resp.clicked() || more_resp.pressed();
+                                ui.dropdown_menu(&more_resp)
+                                    .align(Align::End)
+                                    .children(|ui| {
+                                        ui.submenu("添加到歌单")
+                                            .icon(IconName::List)
+                                            .children(|ui| {
+                                                if ui
+                                                    .menu_item("新建歌单…")
+                                                    .icon(IconName::Plus)
+                                                    .clicked()
+                                                {
+                                                    menu_act =
+                                                        Some(SongMenuAction::NewPlaylist { li });
+                                                }
+                                                if !added.is_empty() {
+                                                    ui.menu_separator();
+                                                }
+                                                for (name, in_pl) in &added {
+                                                    if ui
+                                                        .menu_item(name.clone())
+                                                        .checked(*in_pl)
+                                                        .disabled(*in_pl)
+                                                        .clicked()
+                                                    {
+                                                        menu_act = Some(
+                                                            SongMenuAction::AddToPlaylist {
+                                                                li,
+                                                                pl: name.clone(),
+                                                            },
+                                                        );
+                                                    }
+                                                }
+                                            });
+                                        if in_custom_pl {
+                                            if ui
+                                                .menu_item("从歌单移除")
+                                                .icon(IconName::MinusCircle)
+                                                .clicked()
+                                            {
+                                                menu_act =
+                                                    Some(SongMenuAction::RemoveFromPlaylist {
+                                                        li,
+                                                        pl: active_key.clone(),
+                                                    });
+                                            }
+                                        }
+                                        ui.menu_separator();
+                                        if ui
+                                            .menu_item("搜索/替换歌词")
+                                            .icon(IconName::Search)
+                                            .clicked()
+                                        {
+                                            menu_act = Some(SongMenuAction::LyricSearch { li });
+                                        }
+                                        if is_local
+                                            && ui
+                                                .menu_item("打开文件所在目录")
+                                                .icon(IconName::FolderOpen)
+                                                .clicked()
+                                        {
+                                            menu_act = Some(SongMenuAction::OpenDir { li });
+                                        }
+                                    });
+                                more_pressed
                             });
-                        if plus_clicked {
-                            click_add = Some(li);
-                        } else if resp.clicked() {
+                        if !more_pressed && resp.clicked() {
                             click_play = Some(li);
                         }
                     });
@@ -2139,11 +2767,12 @@ impl DMusic {
                             self.lib_locate_pending = false;
                         }
                     }
-                    if let Some(li) = click_add {
-                        self.add_to_playlist(li);
+                    if let Some(act) = menu_act {
+                        self.run_song_menu_action(act, ui);
                     }
                     if let Some(li) = click_play {
-                        // 左栏曲库：单击不播放（仅记下点击时间），短时间内再次单击同一首（双击）才播放。
+                        // 左栏歌曲：单击不播放（仅记下点击时间），短时间内再次单击同一首（双击）才播放。
+                        // 双击后右侧播放列表变成当前歌单（或「全部」）的完整曲目列表，并从该曲开播。
                         let id = self.library[li].id;
                         let now = Instant::now();
                         let is_double = self
@@ -2155,7 +2784,8 @@ impl DMusic {
                             .unwrap_or(false);
                         if is_double {
                             self.last_lib_click = None;
-                            self.play_now(li);
+                            let key = self.list.active_playlist.clone();
+                            self.play_from_playlist(&key, Some(id));
                         } else {
                             self.last_lib_click = Some((id, now));
                         }
@@ -2560,7 +3190,7 @@ impl DMusic {
             .unwrap_or_default();
 
         ui.column()
-            .w(348)
+            .w(270)
             .h_fill()
             .bg(t.surface)
             .border_l(1, t.border)
@@ -2569,16 +3199,30 @@ impl DMusic {
                 let mut clear_clicked = false;
                 ui.row()
                     .w_fill()
-                    .px(16)
-                    .py(10)
+                    .px(14)
+                    .pt(10)
+                    .pb(4)
                     .gap(8)
                     .items_center()
                     .children(|ui| {
                         ui.text("播放列表").font_semibold();
-                        ui.text(format!("{} 首", self.playlist.len()))
-                            .muted()
-                            .text_sm();
                         ui.spacer();
+                        let can_locate = self
+                            .current
+                            .is_some_and(|id| self.playlist.contains(&id));
+                        if ui
+                            .button("定位正在播放")
+                            .icon(IconName::Locate)
+                            .icon_only()
+                            .ghost()
+                            .small()
+                            .disabled(!can_locate)
+                            .tooltip("定位正在播放的歌曲")
+                            .clicked()
+                        {
+                            self.pl_locate_pending = true;
+                            ui.request_repaint();
+                        }
                         clear_clicked = ui
                             .button("清空播放列表")
                             .icon(IconName::Trash)
@@ -2592,6 +3236,19 @@ impl DMusic {
                 if clear_clicked {
                     self.clear_playlist();
                 }
+                // 队列来源（双击歌单 / 歌单内歌曲时记录）与首数
+                let src_txt = match &self.queue_source {
+                    Some(k) if k.is_empty() => format!(
+                        "来自「{}」 · {} 首",
+                        ALL_PLAYLIST_LABEL,
+                        self.playlist.len()
+                    ),
+                    Some(k) => format!("来自歌单「{k}」 · {} 首", self.playlist.len()),
+                    None => format!("{} 首", self.playlist.len()),
+                };
+                ui.container(Style::row().w_fill().px(14).pb(8)).children(|ui| {
+                    ui.text(src_txt).muted().text_sm().truncate().w_fill();
+                });
 
                 if self.playlist.is_empty() {
                     ui.container(
@@ -2602,7 +3259,7 @@ impl DMusic {
                             .justify_center(),
                     )
                     .children(|ui| {
-                        ui.text("播放列表是空的 · 双击左侧歌曲开始播放")
+                        ui.text("播放列表是空的 · 双击左侧歌单或歌曲开始播放")
                             .muted()
                             .text_sm();
                     });
@@ -2611,7 +3268,7 @@ impl DMusic {
                     let mut remove_pos: Option<usize> = None;
                     let current = self.current;
                     let pl_len = self.playlist.len();
-                    ui.list(pl_len).row_height(50).h(pl_h).show(|ui, pos| {
+                    let pl_list_resp = ui.list(pl_len).row_height(50).h(pl_h).show(|ui, pos| {
                         let id = self.playlist[pos];
                         let Some(&li) = self.lib_index.get(&id) else {
                             return;
@@ -2627,7 +3284,7 @@ impl DMusic {
                         };
                         let title = track.title.clone();
                         let sub = track.artist.clone();
-                        let (rm, resp) = ui
+                        let ((rm, more_pressed), resp) = ui
                             .row()
                             .w_fill()
                             .h_fill()
@@ -2653,20 +3310,59 @@ impl DMusic {
                                         ui.text(sub).text_sm().muted().truncate().w_fill();
                                     }
                                 });
-                                ui.button("从播放列表移除")
-                                    .icon(IconName::Close)
+                                // 「⋯」菜单：原行尾的移除 × 收进菜单。
+                                let more_resp = ui
+                                    .button("歌曲菜单")
+                                    .icon(IconName::More)
                                     .icon_only()
                                     .ghost()
                                     .small()
                                     .tooltip("从播放列表移除")
-                                    .clicked()
+                                    .response();
+                                let more_pressed =
+                                    more_resp.clicked() || more_resp.pressed();
+                                let mut rm_menu = false;
+                                ui.dropdown_menu(&more_resp)
+                                    .align(Align::End)
+                                    .children(|ui| {
+                                        if ui
+                                            .menu_item("从播放列表移除")
+                                            .icon(IconName::Close)
+                                            .clicked()
+                                        {
+                                            rm_menu = true;
+                                        }
+                                    });
+                                (rm_menu, more_pressed)
                             });
                         if rm {
                             remove_pos = Some(pos);
-                        } else if resp.clicked() {
+                        } else if !more_pressed && resp.clicked() {
                             play_pos = Some(pos);
                         }
                     });
+                    if self.pl_locate_pending {
+                        if let Some(row) = current
+                            .and_then(|id| self.playlist.iter().position(|&x| x == id))
+                        {
+                            if let Some(m) = ui.scroll_metrics(&pl_list_resp) {
+                                // 让当前播放行中心对准视口中心；首尾附近由 offset 夹取限制。
+                                let n = pl_len.max(1) as f32;
+                                let row_h = if m.extent > 0.0 { m.extent / n } else { 50.0 };
+                                let target = (row as f32 * row_h + row_h * 0.5
+                                    - m.viewport * 0.5)
+                                    .clamp(0.0, m.max_offset());
+                                ui.set_scroll_offset(&pl_list_resp, target);
+                                self.pl_locate_pending = false;
+                                ui.request_repaint();
+                            } else {
+                                // 列表还没完成首次布局：下一帧再试。
+                                ui.request_repaint();
+                            }
+                        } else {
+                            self.pl_locate_pending = false;
+                        }
+                    }
                     if let Some(p) = remove_pos {
                         self.remove_from_playlist(p);
                     } else if let Some(p) = play_pos {
@@ -2694,7 +3390,7 @@ impl DMusic {
 
                 // 封面与歌曲信息（原中栏内容移到右下角，即原歌词位置）
                 let avail = (h - pl_h - 150.0).max(240.0);
-                let cover_px = (avail - 140.0).clamp(110.0, 230.0).floor();
+                let cover_px = (avail - 140.0).clamp(96.0, 170.0).floor();
                 ui.container(
                     Style::column()
                         .w_fill()
@@ -2702,7 +3398,7 @@ impl DMusic {
                         .items_center()
                         .justify_center()
                         .gap(8)
-                        .px(18),
+                        .px(14),
                 )
                 .children(|ui| {
                     // 封面框
@@ -2785,7 +3481,8 @@ impl DMusic {
                                     ui.tooltip(&sub_resp, format!("源文件：{name}"));
                                 }
                             }
-                            ui.row().gap(8).items_center().children(|ui| {
+                            // 品质与格式分两行居中显示，270 宽下不溢出。
+                            ui.column().gap(6).items_center().children(|ui| {
                                 if !track.quality.is_empty() {
                                     ui.container(
                                         Style::row()
@@ -4443,7 +5140,8 @@ impl App for DMusic {
         // 弹窗打开或正在搜索框输入时不拦截 Space。
         let dialog_open = ui.is_dialog_open(DIALOG_SETTINGS)
             || ui.is_dialog_open(DIALOG_LYRIC_SEARCH)
-            || ui.is_dialog_open(DIALOG_EDIT_META);
+            || ui.is_dialog_open(DIALOG_EDIT_META)
+            || ui.is_dialog_open(DIALOG_DELETE_PLAYLIST);
         if !dialog_open && ui.take_key(Key::F11) {
             self.toggle_lyric_full();
         }
@@ -4471,7 +5169,7 @@ impl App for DMusic {
                     self.next_track();
                 }
             }
-        } else if !dialog_open && !self.search_focused && ui.take_key(Key::Space) {
+        } else if !dialog_open && !self.search_focused && !self.pl_input_focused && ui.take_key(Key::Space) {
             self.toggle_play();
         }
 
@@ -4507,6 +5205,7 @@ impl App for DMusic {
         self.settings_dialog(ui);
         self.lyric_search_dialog(ui);
         self.edit_meta_dialog(ui);
+        self.delete_playlist_dialog(ui);
 
         let toasts = std::mem::take(&mut self.toasts);
         for msg in toasts {

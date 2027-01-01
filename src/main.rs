@@ -28,7 +28,7 @@ fn main() -> Result<(), cpui::Error> {
 
     let mut options = Options::new("DMusic")
         .size(1280.0, 800.0)
-        .min_size(1060.0, 680.0)
+        .min_size(1180.0, 680.0)
         .centered()
         .decorations(false)
         .theme(theme)
