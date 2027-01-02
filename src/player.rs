@@ -51,6 +51,8 @@ enum Cmd {
     Pause,
     Seek(f64),
     Volume(f64),
+    /// 开关 Windows 系统媒体键响应（SMTC CommandManager）。
+    MediaKeys(bool),
     Stop,
     Quit,
 }
@@ -62,7 +64,7 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn new(volume: f32) -> Self {
+    pub fn new(volume: f32, media_keys: bool) -> Self {
         let shared = Arc::new(Shared {
             state: AtomicU8::new(ST_IDLE),
             pos_ms: AtomicU64::new(0),
@@ -72,7 +74,9 @@ impl Player {
         });
         let (tx, rx) = channel::<Cmd>();
         let shared2 = shared.clone();
-        let thread = thread::spawn(move || engine_thread(rx, shared2, volume.clamp(0.0, 1.0) as f64));
+        let thread = thread::spawn(move || {
+            engine_thread(rx, shared2, volume.clamp(0.0, 1.0) as f64, media_keys)
+        });
         Self {
             shared,
             tx,
@@ -106,6 +110,10 @@ impl Player {
         let _ = self.tx.send(Cmd::Volume(volume.clamp(0.0, 1.0) as f64));
     }
 
+    pub fn set_media_keys_enabled(&self, enabled: bool) {
+        let _ = self.tx.send(Cmd::MediaKeys(enabled));
+    }
+
     pub fn stop(&self) {
         let _ = self.tx.send(Cmd::Stop);
     }
@@ -136,13 +144,59 @@ impl Drop for Player {
     }
 }
 
+/// 绑定一条 SMTC 命令到界面事件；`Handled=true` 阻止 MediaPlayer 的默认单源行为（如切歌无列表可切）。
 #[cfg(windows)]
-fn engine_thread(rx: Receiver<Cmd>, shared: Arc<Shared>, volume: f64) {
+macro_rules! bind_smtc {
+    ($cm:expr, $event:ident, $args:ty, $ev:expr, $label:literal) => {{
+        let _ = $cm.$event(&TypedEventHandler::new(
+            move |_, args: windows::core::Ref<$args>| {
+                if let Ok(args) = args.ok()
+                    && !args.Handled().unwrap_or(false)
+                {
+                    let _ = args.SetHandled(true);
+                    crate::log::info(format!("系统媒体键触发: {}", $label));
+                    crate::win::emit_tray_event($ev);
+                }
+                Ok(())
+            },
+        ));
+    }};
+}
+
+/// 切换 MediaPlayer 自带的 SMTC 命令管理器：关闭时系统媒体键完全不落到本程序。
+#[cfg(windows)]
+fn apply_media_keys(cm: &windows::Media::Playback::MediaPlaybackCommandManager, enabled: bool) {
+    use windows::Media::Playback::MediaCommandEnablingRule;
+    if enabled {
+        // 本程序不使用 MediaPlaybackList，Auto 规则下上一首/下一首会被系统禁用，需显式启用。
+        if let Ok(b) = cm.PlayBehavior() {
+            let _ = b.SetEnablingRule(MediaCommandEnablingRule::Always);
+        }
+        if let Ok(b) = cm.PauseBehavior() {
+            let _ = b.SetEnablingRule(MediaCommandEnablingRule::Always);
+        }
+        if let Ok(b) = cm.PreviousBehavior() {
+            let _ = b.SetEnablingRule(MediaCommandEnablingRule::Always);
+        }
+        if let Ok(b) = cm.NextBehavior() {
+            let _ = b.SetEnablingRule(MediaCommandEnablingRule::Always);
+        }
+    }
+    let _ = cm.SetIsEnabled(enabled);
+}
+
+#[cfg(windows)]
+fn engine_thread(rx: Receiver<Cmd>, shared: Arc<Shared>, volume: f64, media_keys: bool) {
+    use crate::win::TrayEvent;
     use windows::core::HSTRING;
     use windows::Foundation::{TimeSpan, TypedEventHandler, Uri};
     use windows::Media::Core::MediaSource;
     use windows::Media::Playback::{
-        MediaPlaybackState, MediaPlayer, MediaPlayerFailedEventArgs,
+        MediaPlaybackCommandManagerNextReceivedEventArgs,
+        MediaPlaybackCommandManagerPauseReceivedEventArgs,
+        MediaPlaybackCommandManagerPlayReceivedEventArgs,
+        MediaPlaybackCommandManagerPreviousReceivedEventArgs, MediaPlaybackState, MediaPlayer,
+        MediaPlayerFailedEventArgs,
     };
     use windows::Storage::StorageFile;
     use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
@@ -160,6 +214,41 @@ fn engine_thread(rx: Receiver<Cmd>, shared: Arc<Shared>, volume: f64) {
         }
     };
     let _ = player.SetVolume(volume);
+
+    // Windows 系统媒体键（SMTC）：MediaPlayer 自带 CommandManager（自动同步播放状态与按钮可用状态）。
+    // 事件转发到托盘/热键的 TrayEvent 通道，由界面线程执行切歌与播放/暂停。
+    let cmd_mgr = player.CommandManager().ok();
+    if let Some(cm) = &cmd_mgr {
+        bind_smtc!(
+            cm,
+            PlayReceived,
+            MediaPlaybackCommandManagerPlayReceivedEventArgs,
+            TrayEvent::PlayPause,
+            "播放"
+        );
+        bind_smtc!(
+            cm,
+            PauseReceived,
+            MediaPlaybackCommandManagerPauseReceivedEventArgs,
+            TrayEvent::PlayPause,
+            "暂停"
+        );
+        bind_smtc!(
+            cm,
+            PreviousReceived,
+            MediaPlaybackCommandManagerPreviousReceivedEventArgs,
+            TrayEvent::Prev,
+            "上一首"
+        );
+        bind_smtc!(
+            cm,
+            NextReceived,
+            MediaPlaybackCommandManagerNextReceivedEventArgs,
+            TrayEvent::Next,
+            "下一首"
+        );
+        apply_media_keys(cm, media_keys);
+    }
 
     let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let failed: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -300,6 +389,12 @@ fn engine_thread(rx: Receiver<Cmd>, shared: Arc<Shared>, volume: f64) {
                 Cmd::Volume(v) => {
                     let _ = player.SetVolume(v);
                 }
+                Cmd::MediaKeys(enabled) => {
+                    if let Some(cm) = &cmd_mgr {
+                        apply_media_keys(cm, enabled);
+                        crate::log::info(format!("系统媒体键响应: {}", if enabled { "开启" } else { "关闭" }));
+                    }
+                }
                 Cmd::Stop => {
                     pending_restore = None;
                     if opened {
@@ -408,11 +503,14 @@ fn engine_thread(rx: Receiver<Cmd>, shared: Arc<Shared>, volume: f64) {
         }
         signal(&shared, &mut signal_last);
     }
+    if let Some(cm) = &cmd_mgr {
+        let _ = cm.SetIsEnabled(false);
+    }
     let _ = player.Pause();
 }
 
 #[cfg(not(windows))]
-fn engine_thread(_rx: Receiver<Cmd>, shared: Arc<Shared>, _volume: f64) {
+fn engine_thread(_rx: Receiver<Cmd>, shared: Arc<Shared>, _volume: f64, _media_keys: bool) {
     *shared.error.lock().unwrap() = Some("当前平台不支持 Media Foundation 播放".into());
     shared.state.store(ST_ERROR, Ordering::Relaxed);
 }

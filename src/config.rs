@@ -5,6 +5,7 @@
 //! `list.json` / `cache.json` 读取时自动兼容并转成 `.gz`。
 
 use crate::theme::ThemeMode;
+use crate::visualizer::VisualizerStyle;
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -134,6 +135,21 @@ pub struct AppConfig {
     pub update_mirror: String,
     /// 歌词搜索（lrclib.net）使用的 HTTP 代理，默认本地 10809；留空表示直连。
     pub lyric_search_proxy: String,
+    // ---- 歌词批量匹配（仅 lrclib.net）----
+    pub batch_dir: String,
+    pub batch_recursive: bool,
+    pub batch_keyword_mode: crate::batch_match::KeywordMode,
+    pub batch_tolerance_ms: i64,
+    pub batch_min_interval_ms: u64,
+    pub batch_max_interval_ms: u64,
+    pub batch_rest_every: usize,
+    pub batch_rest_ms: u64,
+    pub batch_budget_secs: u64,
+    pub batch_fail_limit: usize,
+    pub batch_cooldown_secs: u64,
+    pub batch_existing: crate::batch_match::Existing,
+    pub batch_top_n: usize,
+    pub batch_encoding: crate::batch_match::TextEncoding,
     /// 满屏歌词字号（px）。
     pub lyric_font_size: f32,
     /// 主界面（中栏）歌词基准字号（px，非当前行；当前行略大），可在歌词头用 -/+ 调节。
@@ -179,6 +195,12 @@ pub struct AppConfig {
     pub hk_next: String,
     /// 全局快捷键：显示/隐藏主窗口面板。
     pub hk_panel: String,
+    /// 是否响应 Windows 系统媒体键（播放/暂停、上一首、下一首，通过 SMTC）。
+    pub media_keys: bool,
+    /// 主窗口与满屏歌词是否显示实时频谱（默认关闭，可在设置里选「关闭」或歌词头图标开关切换）。
+    pub visualizer_show: bool,
+    /// 实时频谱样式（见 `visualizer::VisualizerStyle`）。
+    pub visualizer_style: VisualizerStyle,
 }
 
 impl Default for AppConfig {
@@ -194,6 +216,20 @@ impl Default for AppConfig {
             close_to_tray: true,
             update_mirror: "https://x.199311.xyz/".to_string(),
             lyric_search_proxy: "http://127.0.0.1:10809".to_string(),
+            batch_dir: String::new(),
+            batch_recursive: true,
+            batch_keyword_mode: crate::batch_match::KeywordMode::SingerSong,
+            batch_tolerance_ms: 1500,
+            batch_min_interval_ms: 1000,
+            batch_max_interval_ms: 2000,
+            batch_rest_every: 20,
+            batch_rest_ms: 3000,
+            batch_budget_secs: 600,
+            batch_fail_limit: 5,
+            batch_cooldown_secs: 60,
+            batch_existing: crate::batch_match::Existing::Skip,
+            batch_top_n: 3,
+            batch_encoding: crate::batch_match::TextEncoding::Utf8,
             lyric_font_size: 48.0,
             mid_lyric_font_size: 13.0,
             desktop_lyrics: false,
@@ -217,6 +253,9 @@ impl Default for AppConfig {
             hk_prev: "Ctrl+Alt+Left".to_string(),
             hk_next: "Ctrl+Alt+Right".to_string(),
             hk_panel: "Ctrl+Alt+M".to_string(),
+            media_keys: true,
+            visualizer_show: false,
+            visualizer_style: VisualizerStyle::RainbowBars,
         }
     }
 }
@@ -652,6 +691,25 @@ mod tests {
         assert_eq!(parsed.theme, ThemeMode::Light);
         let text = serde_json::to_string(&parsed).unwrap();
         assert!(!text.contains("show_right_panel"));
+
+        // 旧版 config.json 没有 media_keys 字段：默认开启系统媒体键响应。
+        assert!(cfg.media_keys);
+        let mut cfg = AppConfig::default();
+        cfg.media_keys = false;
+        let text = serde_json::to_string(&cfg).unwrap();
+        assert!(text.contains("\"media_keys\":false"));
+        let back: AppConfig = serde_json::from_str(&text).unwrap();
+        assert!(!back.media_keys);
+    }
+
+    #[test]
+    fn visualizer_defaults_off() {
+        use super::AppConfig;
+        // 默认关闭频谱；旧配置缺字段时也按关闭处理。
+        let cfg = AppConfig::default();
+        assert!(!cfg.visualizer_show);
+        let old: AppConfig = serde_json::from_str(r#"{"volume":0.5}"#).unwrap();
+        assert!(!old.visualizer_show);
     }
 
     #[test]

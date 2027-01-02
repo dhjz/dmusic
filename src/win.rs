@@ -18,9 +18,21 @@ pub enum TrayEvent {
     Quit,
 }
 
+/// 文件夹选择结果的用途（避免批量匹配选目录时误加进音源目录列表）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FolderPickTarget {
+    /// 添加音源目录。
+    #[default]
+    Root,
+    /// 歌词批量匹配的目标目录。
+    Batch,
+}
+
 /// 系统文件夹选择器的异步结果（由对话框线程写入，界面线程在 `App::update` 里取走）。
 #[derive(Debug, Clone, Default)]
 pub struct FolderPickResult {
+    /// 本次选择的用途。
+    pub target: FolderPickTarget,
     /// 用户确认选中的文件夹（取消时为 `None`）。
     pub picked: Option<String>,
     /// 下次打开对话框时应使用的初始目录（记住上次所在位置）。
@@ -661,6 +673,11 @@ mod imp {
         if let Some(w) = WAKE_FN.get() {
             w.wake();
         }
+    }
+
+    /// 从非托盘线程（如播放引擎收到系统媒体键）投递界面事件并唤醒界面线程。
+    pub fn emit_tray_event(ev: TrayEvent) {
+        emit(ev);
     }
 
     unsafe fn show_tray_menu(hwnd: HWND) {
@@ -1363,10 +1380,14 @@ mod imp {
         use windows::Win32::UI::Shell::{
             FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog,
             IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
+            SetCurrentProcessExplicitAppUserModelID,
         };
         use windows::core::{HRESULT, PCWSTR};
 
         let mut out = super::FolderPickResult::default();
+        // 设置 AppUserModelID，使 Windows 为本程序单独记住对话框的「最近访问」位置。
+        let app_id = wide_z("DMusic");
+        let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(PCWSTR(app_id.as_ptr())) };
         let com = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) } >= 0;
         let panel: windows::core::Result<IFileOpenDialog> = unsafe {
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
@@ -1426,7 +1447,12 @@ mod imp {
     }
 
     /// 打开系统文件夹选择对话框（异步线程执行，结果由 [`take_folder_pick_result`] 取回）。
-    pub fn pick_folder_dialog(owner_raw: isize, title: &str, initial_dir: &str) {
+    pub fn pick_folder_dialog(
+        owner_raw: isize,
+        title: &str,
+        initial_dir: &str,
+        target: super::FolderPickTarget,
+    ) {
         if FOLDER_PICK_BUSY.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -1435,7 +1461,8 @@ mod imp {
         std::thread::spawn(move || {
             let owner = DialogOwner::new(owner_raw as HWND);
             let owner_hwnd = owner.as_ref().map_or(std::ptr::null_mut(), |o| o.owner);
-            let result = unsafe { show_folder_dialog(owner_hwnd, &title, &initial_dir) };
+            let mut result = unsafe { show_folder_dialog(owner_hwnd, &title, &initial_dir) };
+            result.target = target;
             drop(owner);
             if let Ok(mut slot) = FOLDER_RESULT.lock() {
                 *slot = Some(result);
@@ -1593,7 +1620,15 @@ mod imp {
         Some(Vec::new())
     }
 
-    pub fn pick_folder_dialog(_owner_raw: isize, _title: &str, _initial_dir: &str) {}
+    pub fn emit_tray_event(_ev: super::TrayEvent) {}
+
+    pub fn pick_folder_dialog(
+        _owner_raw: isize,
+        _title: &str,
+        _initial_dir: &str,
+        _target: super::FolderPickTarget,
+    ) {
+    }
 
     pub fn reveal_in_explorer(_path: &str) {}
 
@@ -1604,8 +1639,8 @@ mod imp {
 
 pub use imp::{
     TrayHandle, apply_global_hotkeys, apply_window_rounding, cancel_desk_placement,
-    claim_single_instance, desk_fullscreen_hidden, ensure_borderless_frame, ensure_desk_placed,
-    init_tray_and_wake, maintain_desk_window, pick_folder_dialog, reset_desk_placement,
-    reveal_in_explorer, set_desk_click_through, set_desktop_lyrics_locked, set_desktop_lyrics_on,
-    take_folder_pick_result,
+    claim_single_instance, desk_fullscreen_hidden, emit_tray_event, ensure_borderless_frame,
+    ensure_desk_placed, init_tray_and_wake, maintain_desk_window, pick_folder_dialog,
+    reset_desk_placement, reveal_in_explorer, set_desk_click_through, set_desktop_lyrics_locked,
+    set_desktop_lyrics_on, take_folder_pick_result,
 };

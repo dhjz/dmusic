@@ -1,6 +1,6 @@
 [package]
 name = "dmusic"
-version = "0.3.4"
+version = "0.3.5"
 edition = "2024"
 rust-version = "1.89"
 description = "DMusic · 本地 + WebDAV 音乐播放器，CPUI 纯 CPU 渲染桌面端"
@@ -35,6 +35,8 @@ windows = { version = "=0.62.2", features = [
   "Media_Playback",
   "Media_Core",
   "Storage_Streams",
+  "Win32_Media_Audio",
+  "Win32_Media_Audio_Endpoints",
   "Win32_System_Com",
   "Win32_System_WinRT",
   "Win32_UI_Shell",

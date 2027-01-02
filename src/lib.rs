@@ -1,4 +1,5 @@
 pub mod app;
+pub mod batch_match;
 pub mod config;
 pub mod desklyrics;
 pub mod hotkeys;
@@ -9,5 +10,6 @@ pub mod lyrics;
 pub mod player;
 pub mod theme;
 pub mod updater;
+pub mod visualizer;
 pub mod webdav;
 pub mod win;

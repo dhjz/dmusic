@@ -1,5 +1,6 @@
 //! DMusic 主界面：顶栏 + 歌单/曲库与中栏歌词控制区 + 右侧播放列表 sheet（按需弹出）+ 各弹窗。
 
+use crate::batch_match::{self, Event as BatchEvent, Session as BatchSession, Worker as BatchWorker};
 use crate::config::{self, AppConfig, PlayMode, WebdavConfig};
 use crate::hotkeys;
 use crate::library::{self, LyricsSource, MetaCache, ScanMsg, SourceRef, Track};
@@ -11,6 +12,7 @@ use crate::player::{
 };
 use crate::theme::{self, Tokens};
 use crate::updater::{self, CheckResult, UpdateInfo, UpdateProgress};
+use crate::visualizer::{self, Visualizer, VisualizerStyle};
 use crate::webdav;
 use crate::desklyrics::{
     desk_height, desk_options, desk_target_width, desk_ui, desk_window,
@@ -68,6 +70,16 @@ const MODE_OPTS: [(usize, &str); 4] = [
     (3, "顺序播放"),
 ];
 
+/// 频谱样式选项：第一项「关闭」对应 `visualizer_show = false`，其余选中即开启并切到该样式。
+const VISUALIZER_STYLE_OPTS: [(Option<VisualizerStyle>, &str); 6] = [
+    (None, "关闭"),
+    (Some(VisualizerStyle::RainbowBars), VisualizerStyle::RainbowBars.label()),
+    (Some(VisualizerStyle::AccentBars), VisualizerStyle::AccentBars.label()),
+    (Some(VisualizerStyle::GradientBars), VisualizerStyle::GradientBars.label()),
+    (Some(VisualizerStyle::PillGradient), VisualizerStyle::PillGradient.label()),
+    (Some(VisualizerStyle::Wave), VisualizerStyle::Wave.label()),
+];
+
 const DIALOG_SETTINGS: &str = "settings";
 #[cfg(not(windows))]
 const DIALOG_PICK_ROOT: &str = "pick_root";
@@ -104,7 +116,8 @@ enum SongMenuAction {
 enum LyricSearchMsg {
     Done {
         token: u64,
-        track_id: u64,
+        /// 曲库曲目 id；批量匹配触发的单独搜索不写入曲库缓存，传 `None`。
+        cache_key: Option<u64>,
         query: String,
         result: Result<Vec<LyricCandidate>, String>,
     },
@@ -195,6 +208,10 @@ pub struct DMusic {
     current: Option<u64>,
     // ---- 播放器 ----
     player: Player,
+    /// WASAPI 环回频谱采集线程（主窗口 / 满屏歌词共用）。
+    visualizer: Visualizer,
+    /// 暂停后频谱平滑落回基线所需的剩余重绘帧数。
+    viz_decay_frames: u8,
     volume: f32,
     last_volume: f32,
     play_mode_idx: usize,
@@ -235,6 +252,8 @@ pub struct DMusic {
     lyric_manual_until: Option<Instant>,
     // ---- 歌词搜索（lrclib.net） ----
     lyric_search_track: Option<u64>,
+    /// 搜索目标来自批量匹配时的 (文件下标, 音频路径)；`Some` 时不走曲库曲目路径。
+    lyric_search_batch: Option<(usize, PathBuf)>,
     lyric_search_query: String,
     lyric_search_results: Vec<LyricCandidate>,
     lyric_search_selected: Option<usize>,
@@ -266,6 +285,8 @@ pub struct DMusic {
     hk_suspended: bool,
     /// 已成功下发给系统注册的全局快捷键字符串（避免每帧重复 RegisterHotKey）。
     hk_applied: Option<[String; 5]>,
+    /// 已下发给播放引擎的系统媒体键开关（避免每帧重复发送）。
+    smtc_applied: Option<bool>,
     // ---- 设置弹窗编辑态 ----
     edit_close_to_tray: bool,
     edit_update_mirror: String,
@@ -333,6 +354,9 @@ pub struct DMusic {
     drop_folder: Option<DropFolderPrompt>,
     /// 添加音源目录触发重扫后，待扫描完成再处理的同批音频文件 (文件列表, 目标歌单, 插入下标)。
     drop_after_scan: Vec<(Vec<PathBuf>, Option<String>, Option<usize>)>,
+    // ---- 歌词批量匹配（仅 lrclib.net）----
+    batch: BatchSession,
+    batch_worker: BatchWorker,
 }
 
 impl DMusic {
@@ -377,6 +401,7 @@ impl DMusic {
             update_tx,
             update_rx,
             lyric_search_track: None,
+            lyric_search_batch: None,
             lyric_search_query: String::new(),
             lyric_search_results: Vec::new(),
             lyric_search_selected: None,
@@ -396,10 +421,13 @@ impl DMusic {
             hk_prev_vks: Vec::new(),
             hk_suspended: false,
             hk_applied: None,
+            smtc_applied: None,
             pending_open_settings: first_run,
             volume,
             last_volume: if volume > 0.001 { volume } else { 0.8 },
-            player: Player::new(volume),
+            player: Player::new(volume, cfg.media_keys),
+            visualizer: Visualizer::new(),
+            viz_decay_frames: 0,
             play_mode_idx,
             rng: seed(),
             scan_tx,
@@ -455,6 +483,8 @@ impl DMusic {
             drop_prompt: None,
             drop_folder: None,
             drop_after_scan: Vec::new(),
+            batch: BatchSession::default(),
+            batch_worker: BatchWorker::new(),
         };
         app.rebuild_sources();
         config::prune_audio_cache(&config::audio_cache_dir(), AUDIO_CACHE_MAX);
@@ -869,7 +899,8 @@ impl DMusic {
             || ui.is_dialog_open(DIALOG_DETAILS)
             || ui.is_dialog_open(DIALOG_PLAYLIST)
             || ui.is_dialog_open(DIALOG_DROP_ADD)
-            || ui.is_dialog_open(DIALOG_DROP_FOLDER);
+            || ui.is_dialog_open(DIALOG_DROP_FOLDER)
+            || ui.is_dialog_open(batch_match::DIALOG);
         if busy {
             self.toasts.push("请先关闭当前弹窗后再拖入文件".into());
             return;
@@ -1423,6 +1454,14 @@ impl DMusic {
         ui.open_dialog(DIALOG_SETTINGS);
     }
 
+    /// 主窗口 / 满屏歌词共用的频谱显隐开关。
+    fn toggle_visualizer(&mut self) {
+        self.cfg.visualizer_show = !self.cfg.visualizer_show;
+        self.viz_decay_frames = 10;
+        self.cfg_dirty = true;
+        self.save_cfg();
+    }
+
     /// 把当前播放进度（秒）写入 `list.json.gz`，供下次启动恢复当前歌曲后续播。
     /// 仅在有当前歌曲且播放器状态有效、进度变化超过 0.05 秒时写盘。
     fn save_playback_position(&mut self) {
@@ -1682,17 +1721,54 @@ impl DMusic {
         }
     }
 
+    /// 对批量匹配中选中的本地音频打开单曲搜索弹窗（默认关键词跟随批量搜索模式）。
+    fn open_lyric_search_for_file(&mut self, ui: &mut Ui<'_>, index: usize) {
+        let Some((path, query)) = self.batch.files.get(index).map(|f| {
+            (
+                f.path.clone(),
+                self.cfg
+                    .batch_keyword_mode
+                    .keyword(&f.name, &f.singer, &f.stem),
+            )
+        }) else {
+            return;
+        };
+        if self.lyric_full {
+            self.set_lyric_full(false);
+        }
+        self.lyric_search_batch = Some((index, path));
+        self.lyric_search_track = None;
+        self.lyric_search_token = self.lyric_search_token.wrapping_add(1);
+        self.lyric_search_query = query;
+        self.lyric_search_results.clear();
+        self.lyric_search_selected = None;
+        self.lyric_search_status = LyricSearchStatus::Idle;
+        ui.open_dialog(DIALOG_LYRIC_SEARCH);
+        self.start_lyric_search();
+    }
+
     fn start_lyric_search(&mut self) {
-        let Some(tid) = self.lyric_search_track else {
-            return;
+        let (duration, cache_key, desc) = if let Some((i, _)) = self.lyric_search_batch {
+            let Some(f) = self.batch.files.get(i) else {
+                return;
+            };
+            (
+                f.duration_ms as f64 / 1000.0,
+                None,
+                format!("{} - {}", f.singer, f.name),
+            )
+        } else {
+            let Some(tid) = self.lyric_search_track else {
+                return;
+            };
+            let Some(&li) = self.lib_index.get(&tid) else {
+                return;
+            };
+            let track = self.library[li].clone();
+            (track.duration, Some(tid), format!("{} - {}", track.artist, track.title))
         };
-        let Some(&li) = self.lib_index.get(&tid) else {
-            return;
-        };
-        let track = self.library[li].clone();
         let query = self.lyric_search_query.trim().to_string();
         let (artist, title) = lrclib::parse_query(&query);
-        let duration = track.duration;
         let proxy = self.cfg.lyric_search_proxy.trim().to_string();
         let proxy_desc = if proxy.is_empty() {
             "直连".to_string()
@@ -1706,7 +1782,7 @@ impl DMusic {
         self.lyric_search_selected = None;
         log::info(format!(
             "歌词搜索开始：{}（{} · {:.0}s，{}）",
-            query, track.title, duration, proxy_desc
+            query, desc, duration, proxy_desc
         ));
         let tx = self.lyric_search_tx.clone();
         let wake = self.wake_cb();
@@ -1714,7 +1790,7 @@ impl DMusic {
             let result = lrclib::search(&artist, &title, &query, duration, &proxy);
             let _ = tx.send(LyricSearchMsg::Done {
                 token,
-                track_id: tid,
+                cache_key,
                 query,
                 result,
             });
@@ -2613,10 +2689,27 @@ impl DMusic {
             }
         }
 
+        // 歌词批量匹配后台事件
+        while let Ok(ev) = self.batch_worker.rx.try_recv() {
+            match ev {
+                BatchEvent::Scanned(res) => self.batch.apply_scanned(res),
+                BatchEvent::Progress(p) => self.batch.apply_progress(p),
+                BatchEvent::Batch(batch) => {
+                    if let Some(note) = self.batch.apply_batch(batch) {
+                        self.toasts.push(note);
+                    }
+                }
+                BatchEvent::Confirmed(index, res) => {
+                    let note = self.batch.apply_confirmed(index, res);
+                    self.toasts.push(note);
+                }
+            }
+        }
+
         // 在线歌词搜索结果
         while let Ok(LyricSearchMsg::Done {
             token,
-            track_id,
+            cache_key,
             query,
             result,
         }) = self.lyric_search_rx.try_recv()
@@ -2631,14 +2724,16 @@ impl DMusic {
                     self.lyric_search_status = LyricSearchStatus::Done { cached: false };
                     self.lyric_search_results = list.clone();
                     self.lyric_search_selected = selected;
-                    self.lyric_search_cache.insert(
-                        track_id,
-                        LyricSearchCache {
-                            query,
-                            results: list,
-                            selected,
-                        },
-                    );
+                    if let Some(tid) = cache_key {
+                        self.lyric_search_cache.insert(
+                            tid,
+                            LyricSearchCache {
+                                query,
+                                results: list,
+                                selected,
+                            },
+                        );
+                    }
                     log::info(format!("歌词搜索完成：{n} 条结果"));
                 }
                 Err(e) => {
@@ -2717,6 +2812,13 @@ impl DMusic {
         win::set_desktop_lyrics_on(self.cfg.desktop_lyrics);
         win::set_desktop_lyrics_locked(self.cfg.dl_locked);
 
+        // 频谱：环回采集的是系统混音，仅在 DMusic 播放时启用，暂停时平滑落回基线。
+        let viz_active = self.cfg.visualizer_show && matches!(snap.state, ST_PLAYING | ST_OPENING);
+        self.visualizer.set_active(viz_active);
+        if viz_active {
+            self.viz_decay_frames = 10;
+        }
+
         // 防抖保存配置
         if self.cfg_dirty && self.last_cfg_save.elapsed() >= Duration::from_millis(800) {
             self.save_cfg();
@@ -2725,15 +2827,27 @@ impl DMusic {
         // 定时重绘
         let active = self.scanning
             || matches!(snap.state, ST_OPENING | ST_PLAYING)
+            || viz_active
+            || (self.cfg.visualizer_show && self.viz_decay_frames > 0)
             || self.lyrics_pending.is_some()
             || self.dl.is_some()
+            || self.batch.busy
             || matches!(self.lyric_search_status, LyricSearchStatus::Searching)
             || matches!(
                 self.update_state,
                 UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::Extracting
             );
         if active {
-            ui.request_repaint_after(Duration::from_millis(50));
+            let interval = if viz_active {
+                // 频谱播放中按 60fps 重绘；采集线程已把系统定时器精度拉到 1ms。
+                Duration::from_millis(16)
+            } else {
+                if self.viz_decay_frames > 0 {
+                    self.viz_decay_frames -= 1;
+                }
+                Duration::from_millis(50)
+            };
+            ui.request_repaint_after(interval);
         }
     }
 
@@ -2897,6 +3011,16 @@ impl DMusic {
                     if let Some(w) = &self.ui_waker {
                         w.wake();
                     }
+                }
+                if ui
+                    .button("批量匹配歌词")
+                    .icon(IconName::Download)
+                    .icon_only()
+                    .ghost()
+                    .tooltip("批量匹配本地文件夹歌词（lrclib.net）")
+                    .clicked()
+                {
+                    ui.open_dialog(batch_match::DIALOG);
                 }
                 // 主题切换：深色时显示太阳（点击变白），白色时显示月亮（点击变深）
                 let light = self.cfg.theme.is_light();
@@ -3783,6 +3907,18 @@ impl DMusic {
                         self.cfg_dirty = true;
                         self.save_cfg();
                     }
+                    if icon_toggle(
+                        ui,
+                        IconName::VolumeHigh,
+                        self.cfg.visualizer_show,
+                        if self.cfg.visualizer_show {
+                            "频谱显示：已开启（点击关闭；样式可在设置里切换或选「关闭」）"
+                        } else {
+                            "频谱显示：已关闭（点击开启）"
+                        },
+                    ) {
+                        self.toggle_visualizer();
+                    }
                     if ui
                         .button("搜索歌词")
                         .icon(IconName::Search)
@@ -3923,6 +4059,14 @@ impl DMusic {
                         self.lyric_manual_until = None;
                         self.seek_to(t);
                     }
+                }
+
+                // 实时频谱带（歌词区底部、进度条上方；左右各让出 46px 时间标签 + 10px 间距，与进度条等宽）
+                if self.cfg.visualizer_show {
+                    let bands = self.visualizer.bands();
+                    ui.container(Style::row().w_fill().px(56)).children(|ui| {
+                        visualizer::paint(ui, &bands, self.cfg.visualizer_style, 104.0);
+                    });
                 }
 
                 // 进度条
@@ -4494,6 +4638,18 @@ impl DMusic {
                         self.cfg_dirty = true;
                         self.save_cfg();
                     }
+                    if icon_toggle(
+                        ui,
+                        IconName::VolumeHigh,
+                        self.cfg.visualizer_show,
+                        if self.cfg.visualizer_show {
+                            "频谱显示：已开启（点击关闭；样式可在设置里切换或选「关闭」）"
+                        } else {
+                            "频谱显示：已关闭（点击开启）"
+                        },
+                    ) {
+                        self.toggle_visualizer();
+                    }
                     ui.spacer();
                     if ui
                         .button("减小字号")
@@ -4657,6 +4813,13 @@ impl DMusic {
                 .gap(14)
                 .items_center()
                 .children(|ui| {
+                    // 实时频谱带（歌词区底部、进度条上方；与进度条等宽：860 - 左右各 50px 时间标签 - 12px 间距）
+                    if self.cfg.visualizer_show {
+                        let bands = self.visualizer.bands();
+                        ui.container(Style::row().w_fill().max_w(860).px(62)).children(|ui| {
+                            visualizer::paint(ui, &bands, self.cfg.visualizer_style, 200.0);
+                        });
+                    }
                     ui.row()
                         .w_fill()
                         .max_w(860)
@@ -4774,6 +4937,7 @@ impl DMusic {
         let muted_fg = t.muted_foreground;
         let mut save = false;
         let mut cancel = false;
+        let media_keys_before = self.cfg.media_keys;
         let mut pick_folder = false;
         let mut add_root: Option<String> = None;
         let mut remove_root: Option<usize> = None;
@@ -4916,6 +5080,39 @@ impl DMusic {
                 ui.text("配置保存在程序同目录的 data\\config.json 中（密码为明文）。")
                     .muted()
                     .text_sm();
+
+                ui.separator();
+
+                // 频谱样式（第一项「关闭」；直接改配置，立即生效；显隐开关也在歌词头 / 满屏顶栏）
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.text("频谱样式").font_semibold();
+                    ui.spacer();
+                    let mut shown = if self.cfg.visualizer_show {
+                        Some(self.cfg.visualizer_style)
+                    } else {
+                        None
+                    };
+                    let sel = ui
+                        .select(&mut shown, &VISUALIZER_STYLE_OPTS)
+                        .small()
+                        .w(160)
+                        .tooltip("第一项「关闭」隐藏频谱；其余为主窗口与满屏歌词共用的实时频谱样式");
+                    if sel.changed() {
+                        match shown {
+                            Some(style) => {
+                                self.cfg.visualizer_style = style;
+                                self.cfg.visualizer_show = true;
+                                self.viz_decay_frames = 10;
+                            }
+                            None => {
+                                self.cfg.visualizer_show = false;
+                                self.viz_decay_frames = 0;
+                            }
+                        }
+                        self.cfg_dirty = true;
+                        self.save_cfg();
+                    }
+                });
 
                 ui.separator();
 
@@ -5133,6 +5330,11 @@ impl DMusic {
                 ui.text("点击按钮后按键录入：Esc 取消、Backspace 清除；留空的项不启用。小键盘键需开启 NumLock。窗口内快捷键不变，另加 F12 开关桌面歌词。")
                     .muted()
                     .text_sm();
+                ui.checkbox(
+                    &mut self.cfg.media_keys,
+                    "响应系统媒体键（键盘/耳机上的播放/暂停、上一首、下一首）",
+                )
+                .tooltip("通过 Windows 系统媒体控制响应；关闭后媒体键交给其他播放器");
 
                 ui.separator();
 
@@ -5229,6 +5431,13 @@ impl DMusic {
                 });
             });
 
+        if self.cfg.media_keys != media_keys_before {
+            self.cfg_dirty = true;
+            if let Some(w) = &self.ui_waker {
+                w.wake();
+            }
+        }
+
         if !ui.is_dialog_open(DIALOG_SETTINGS) {
             self.hk_recording = None;
         }
@@ -5246,7 +5455,7 @@ impl DMusic {
                     })
                     .unwrap_or(0);
                 let initial = self.initial_pick_dir();
-                win::pick_folder_dialog(hwnd, "选择音乐目录", &initial);
+                win::pick_folder_dialog(hwnd, "选择音乐目录", &initial, win::FolderPickTarget::Root);
             }
             #[cfg(not(windows))]
             {
@@ -5618,11 +5827,34 @@ impl DMusic {
         let mut do_apply = false;
         let mut pick: Option<usize> = None;
 
-        let track: Option<Track> = self
-            .lyric_search_track
-            .or(self.current)
-            .and_then(|id| self.lib_index.get(&id).copied())
-            .and_then(|i| self.library.get(i).cloned());
+        let is_batch = self.lyric_search_batch.is_some();
+        let track: Option<Track> = if is_batch {
+            None
+        } else {
+            self.lyric_search_track
+                .or(self.current)
+                .and_then(|id| self.lib_index.get(&id).copied())
+                .and_then(|i| self.library.get(i).cloned())
+        };
+        let (head, duration): (Option<String>, f64) = if let Some((i, _)) = self.lyric_search_batch
+            && let Some(f) = self.batch.files.get(i)
+        {
+            let head = if f.singer.trim().is_empty() {
+                f.name.clone()
+            } else {
+                format!("{} - {}", f.singer.trim(), f.name.trim())
+            };
+            (Some(head), f.duration_ms as f64 / 1000.0)
+        } else if let Some(tr) = &track {
+            let head = if tr.artist.trim().is_empty() {
+                tr.title.clone()
+            } else {
+                format!("{} - {}", tr.artist.trim(), tr.title.trim())
+            };
+            (Some(head), tr.duration)
+        } else {
+            (None, 0.0)
+        };
         let selected = self.lyric_search_selected;
         let results_len = self.lyric_search_results.len();
         let searching = matches!(self.lyric_search_status, LyricSearchStatus::Searching);
@@ -5644,27 +5876,26 @@ impl DMusic {
             .title("搜索歌词 · lrclib.net")
             .w(680)
             .children(|ui| {
-                if let Some(tr) = &track {
-                    let head = if tr.artist.trim().is_empty() {
-                        tr.title.clone()
-                    } else {
-                        format!("{} - {}", tr.artist.trim(), tr.title.trim())
-                    };
+                if let Some(head) = head {
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
                         ui.icon(IconName::MusicNote)
                             .size(16)
                             .text_color(t.brand());
                         ui.text(head).font_medium().truncate().w_fill();
-                        if tr.duration > 0.0 {
-                            ui.text(fmt_time(tr.duration))
+                        if duration > 0.0 {
+                            ui.text(fmt_time(duration))
                                 .muted()
                                 .text_sm()
                                 .tabular_nums(true);
                         }
                     });
-                    ui.text("在 lrclib.net 搜索歌词，选中后保存到歌曲同目录的同名 .lrc 文件")
-                        .muted()
-                        .text_sm();
+                    ui.text(if is_batch {
+                        "在 lrclib.net 搜索歌词，选中后按批量匹配策略保存到音频同目录的同名 .lrc"
+                    } else {
+                        "在 lrclib.net 搜索歌词，选中后保存到歌曲同目录的同名 .lrc 文件"
+                    })
+                    .muted()
+                    .text_sm();
                     ui.separator();
                 }
 
@@ -5824,18 +6055,32 @@ impl DMusic {
 
                 // 底部操作
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    if ui
-                        .checkbox(&mut self.cfg.lyric_t2s, "繁转简")
-                        .tooltip("保存歌词时将繁体中文转换为简体中文（不影响搜索结果缓存）")
-                        .changed()
-                    {
-                        self.cfg_save_now();
-                    }
-                    ui.text("结果缓存在内存中，可重复打开更换")
+                    if is_batch {
+                        let opts = batch_match::Options::from_config(&self.cfg);
+                        ui.text(format!(
+                            "按批量策略保存：已有歌词{} · {} · 繁转简{}",
+                            opts.existing.label(),
+                            opts.encoding.label(),
+                            if opts.t2s { "开" } else { "关" }
+                        ))
                         .muted()
                         .text_sm()
                         .truncate()
                         .w_fill();
+                    } else {
+                        if ui
+                            .checkbox(&mut self.cfg.lyric_t2s, "繁转简")
+                            .tooltip("保存歌词时将繁体中文转换为简体中文（不影响搜索结果缓存）")
+                            .changed()
+                        {
+                            self.cfg_save_now();
+                        }
+                        ui.text("结果缓存在内存中，可重复打开更换")
+                            .muted()
+                            .text_sm()
+                            .truncate()
+                            .w_fill();
+                    }
                     if ui.button("取消").outline().clicked() {
                         do_close = true;
                     }
@@ -5862,33 +6107,83 @@ impl DMusic {
         if do_apply {
             if let Some(i) = self.lyric_search_selected
                 && let Some(cand) = self.lyric_search_results.get(i).cloned()
-                && let Some(tid) = self.lyric_search_track
             {
-                match self.apply_lyric_candidate(tid, &cand) {
-                    Ok(()) => {
-                        self.sync_lyric_search_cache_selection();
-                        self.toasts.push(format!(
-                            "歌词已保存：{}（{}{}）",
-                            cand.track_name,
-                            if cand.synced { "同步歌词" } else { "纯文本歌词" },
-                            if self.cfg.lyric_t2s { "，繁转简" } else { "" }
-                        ));
-                        ui.close_dialog(DIALOG_LYRIC_SEARCH);
+                if let Some((index, path)) = self.lyric_search_batch.clone() {
+                    let opts = batch_match::Options::from_config(&self.cfg);
+                    match batch_match::save_lyric_beside(&path, &cand.lyrics, &opts) {
+                        Ok(Some(saved)) => {
+                            if self.batch.matches.len() <= index {
+                                self.batch.matches.resize(index + 1, None);
+                            }
+                            self.batch.matches[index] = Some(batch_match::Match {
+                                message: format!("已确认 · {}", saved.display()),
+                                pending: false,
+                                candidates: Vec::new(),
+                                saved_path: Some(saved.display().to_string()),
+                            });
+                            if let Some(f) = self.batch.files.get_mut(index) {
+                                f.has_lyric = true;
+                            }
+                            self.toasts.push(format!(
+                                "歌词已保存：{}（{}{}）",
+                                saved.display(),
+                                if cand.synced { "同步歌词" } else { "纯文本歌词" },
+                                if opts.t2s { "，繁转简" } else { "" }
+                            ));
+                            self.lyric_search_batch = None;
+                            ui.close_dialog(DIALOG_LYRIC_SEARCH);
+                        }
+                        Ok(None) => {
+                            self.toasts
+                                .push("已有同名歌词，按当前批量策略跳过".into());
+                            self.lyric_search_batch = None;
+                            ui.close_dialog(DIALOG_LYRIC_SEARCH);
+                        }
+                        Err(e) => {
+                            log::error(format!("保存歌词失败：{e}"));
+                            self.lyric_search_status = LyricSearchStatus::Error(e);
+                        }
                     }
-                    Err(e) => {
-                        log::error(format!("保存歌词失败：{e}"));
-                        self.lyric_search_status = LyricSearchStatus::Error(e);
+                } else if let Some(tid) = self.lyric_search_track {
+                    match self.apply_lyric_candidate(tid, &cand) {
+                        Ok(()) => {
+                            self.sync_lyric_search_cache_selection();
+                            self.toasts.push(format!(
+                                "歌词已保存：{}（{}{}）",
+                                cand.track_name,
+                                if cand.synced { "同步歌词" } else { "纯文本歌词" },
+                                if self.cfg.lyric_t2s { "，繁转简" } else { "" }
+                            ));
+                            ui.close_dialog(DIALOG_LYRIC_SEARCH);
+                        }
+                        Err(e) => {
+                            log::error(format!("保存歌词失败：{e}"));
+                            self.lyric_search_status = LyricSearchStatus::Error(e);
+                        }
                     }
                 }
             }
         }
         if do_close {
             self.sync_lyric_search_cache_selection();
+            self.lyric_search_batch = None;
             ui.close_dialog(DIALOG_LYRIC_SEARCH);
         }
         if dismissed {
             self.sync_lyric_search_cache_selection();
             self.lyric_search_track = None;
+            self.lyric_search_batch = None;
+        }
+    }
+
+    // 歌词批量匹配宽弹窗（逻辑全部在 batch_match.rs）
+    fn batch_match_dialog(&mut self, ui: &mut Ui<'_>) {
+        match batch_match::dialog(ui, &mut self.cfg, &mut self.batch, &self.batch_worker) {
+            batch_match::DialogAction::SaveCfg => self.cfg_save_now(),
+            batch_match::DialogAction::OpenSingleSearch(index) => {
+                self.open_lyric_search_for_file(ui, index);
+            }
+            batch_match::DialogAction::None => {}
         }
     }
 }
@@ -6256,7 +6551,8 @@ impl App for DMusic {
             || ui.is_dialog_open(DIALOG_DETAILS)
             || ui.is_dialog_open(DIALOG_PLAYLIST)
             || ui.is_dialog_open(DIALOG_DROP_ADD)
-            || ui.is_dialog_open(DIALOG_DROP_FOLDER);
+            || ui.is_dialog_open(DIALOG_DROP_FOLDER)
+            || ui.is_dialog_open(batch_match::DIALOG);
         if !dialog_open && ui.take_key(Key::F11) {
             self.toggle_lyric_full();
         }
@@ -6318,6 +6614,8 @@ impl App for DMusic {
             });
         }
         self.settings_dialog(ui);
+        self.batch_match_dialog(ui);
+        // 单曲搜索弹窗需盖在批量匹配弹窗之上（批量待确认台可唤起它）。
         self.lyric_search_dialog(ui);
         self.edit_meta_dialog(ui);
         self.delete_playlist_dialog(ui);
@@ -6370,6 +6668,7 @@ impl App for DMusic {
         if self.ui_waker.is_none() {
             let w = app.waker();
             self.player.set_waker(w.clone());
+            self.batch_worker.set_waker(w.clone());
             self.ui_waker = Some(w);
         }
         #[cfg(windows)]
@@ -6424,6 +6723,11 @@ impl App for DMusic {
                     }
                 }
             }
+        }
+        // 系统媒体键（SMTC）开关：配置变化时下发给播放引擎（默认开启）
+        if self.smtc_applied != Some(self.cfg.media_keys) {
+            self.player.set_media_keys_enabled(self.cfg.media_keys);
+            self.smtc_applied = Some(self.cfg.media_keys);
         }
         // 桌面歌词窗口开关（update 在被唤醒时运行，配置/播放状态变化处会主动 wake）。
         // 不需要展示的场合（未开启、没点歌、满屏歌词、勾选暂停隐藏后的暂停）直接关闭窗口，不留任何黑底块。
@@ -6537,22 +6841,36 @@ impl App for DMusic {
             }
         }
 
-        // 系统文件夹选择器结果（独立对话框线程返回）：加入待保存的本地目录列表，并记住上次所在目录。
+        // 系统文件夹选择器结果（独立对话框线程返回）：按用途分流并记住上次所在目录。
         #[cfg(windows)]
         if let Some(res) = win::take_folder_pick_result() {
             log::info(format!(
-                "选择文件夹结果: picked={:?}, last_dir={:?}",
-                res.picked, res.last_dir
+                "选择文件夹结果: target={:?}, picked={:?}, last_dir={:?}",
+                res.target, res.picked, res.last_dir
             ));
-            if let Some(picked) = res.picked
-                && !self.edit_roots.contains(&picked)
-            {
-                self.edit_roots.push(picked);
+            let mut cfg_changed = false;
+            match res.target {
+                win::FolderPickTarget::Root => {
+                    if let Some(picked) = res.picked
+                        && !self.edit_roots.contains(&picked)
+                    {
+                        self.edit_roots.push(picked);
+                    }
+                }
+                win::FolderPickTarget::Batch => {
+                    if let Some(picked) = res.picked {
+                        self.cfg.batch_dir = picked;
+                        cfg_changed = true;
+                    }
+                }
             }
             if let Some(dir) = res.last_dir
                 && self.cfg.last_pick_dir != dir
             {
                 self.cfg.last_pick_dir = dir;
+                cfg_changed = true;
+            }
+            if cfg_changed {
                 self.save_cfg();
             }
             if let Some(w) = &self.ui_waker {
@@ -6587,7 +6905,7 @@ impl App for DMusic {
 }
 
 
-fn fmt_time(secs: f64) -> String {
+pub(crate) fn fmt_time(secs: f64) -> String {
     let s = if secs.is_finite() && secs > 0.0 {
         secs as u64
     } else {

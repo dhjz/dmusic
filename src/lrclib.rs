@@ -133,16 +133,17 @@ pub fn search(
             encode_component(artist),
             encode_component(title)
         );
-        records = fetch(&url, proxy)?;
+        records = fetch_records(&url, proxy)?;
     }
     if records.is_empty() && !q.is_empty() {
         let url = format!("{API_SEARCH}?q={}", encode_component(q));
-        records = fetch(&url, proxy)?;
+        records = fetch_records(&url, proxy)?;
     }
     Ok(rank(records, artist, title, target_duration))
 }
 
-fn fetch(url: &str, proxy: &str) -> Result<Vec<LrclibRecord>, String> {
+/// 直接请求 lrclib.net 搜索接口并解析记录（批量匹配复用同一 HTTP 客户端配置）。
+pub fn fetch_records(url: &str, proxy: &str) -> Result<Vec<LrclibRecord>, String> {
     let proxy = parse_proxy(proxy)?;
     let mut builder = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(15)))
