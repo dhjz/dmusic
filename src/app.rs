@@ -78,10 +78,16 @@ const DIALOG_DELETE_PLAYLIST: &str = "delete_playlist";
 const DIALOG_PLAYLIST: &str = "playlist";
 /// 歌曲详情弹窗（完整参数）。
 const DIALOG_DETAILS: &str = "details";
+/// 拖入歌曲后的汇总确认弹窗（立即播放 / 仅添加 / 取消）。
+const DIALOG_DROP_ADD: &str = "drop_add";
+/// 拖入文件夹时「是否添加为音源目录」确认弹窗。
+const DIALOG_DROP_FOLDER: &str = "drop_folder";
 /// 歌单名称最大字符数（中文/字母/数字都按 1 个字符计）。
 const PLAYLIST_NAME_MAX: usize = 10;
-/// 内置固定歌单「全部」的显示名（同样作为 `list.json` 中 `active_playlist` 的空串语义）。
+/// 内置固定歌单「全部」的显示名（同样作为 `list.json.gz` 中 `active_playlist` 的空串语义）。
 const ALL_PLAYLIST_LABEL: &str = "全部";
+/// 中栏歌曲列表每行高度（逻辑像素），与 `ui.list(..).row_height(..)` 保持一致，用于拖入时计算插入位置。
+const SONG_ROW_H: f32 = 58.0;
 
 /// 左栏歌曲行菜单（「⋯」）里的一项动作；`li` 为该曲在 `library` 中的下标。
 enum SongMenuAction {
@@ -131,6 +137,43 @@ enum UpdateState {
     Extracting,
     Applying,
     Error(String),
+}
+
+/// 拖入文件时，与曲库已有曲目「歌名 + 歌手相同但格式 / 音质不同」的冲突项，等待用户确认。
+struct DropConflict {
+    track: Track,
+    /// 曲库已有（或本批先到）同歌名歌手曲目的 `格式 · 音质` 说明，用于弹窗展示。
+    existing: String,
+    /// 是否仍要添加（默认勾选；不会覆盖已有曲目）。
+    checked: bool,
+}
+
+/// 一次拖入的汇总结果，批量汇总成一次弹窗确认。
+struct DropPrompt {
+    /// `Some(歌单名)`：加入该歌单（无播放询问）；`None`：加入「全部」（询问是否立即播放）。
+    playlist: Option<String>,
+    /// 目标歌单内的原始条目插入下标（`None` = 追加到末尾，或目标不是歌单）。
+    insert_at: Option<usize>,
+    /// 曲库中不存在、可直接新增的曲目（按拖入顺序）。
+    new_tracks: Vec<Track>,
+    /// 同名不同质的冲突项，逐项勾选是否仍要添加。
+    conflicts: Vec<DropConflict>,
+    /// 已存在（同文件，或歌名 / 歌手 / 格式 / 音质全同）而跳过的曲目展示名。
+    dups: Vec<String>,
+    /// 目标为歌单时：曲库已有但不在该歌单中的曲目 id，直接补入歌单。
+    existing_ids: Vec<u64>,
+}
+
+/// 拖入文件夹的确认状态：确认或取消后再处理同批拖入的音频文件。
+struct DropFolderPrompt {
+    /// 待确认添加为音源目录的文件夹（已归一化路径）。
+    dirs: Vec<String>,
+    /// 同批拖入的音频文件，目录确认 / 取消后再按原目标处理。
+    files: Vec<PathBuf>,
+    /// 拖入时的目标歌单（`None` = 全部）。
+    target_pl: Option<String>,
+    /// 目标歌单内的原始条目插入下标（`None` = 末尾）。
+    insert_at: Option<usize>,
 }
 
 pub struct DMusic {
@@ -247,9 +290,9 @@ pub struct DMusic {
     toasts: Vec<String>,
     cfg_dirty: bool,
     last_cfg_save: Instant,
-    /// 上次把播放进度写入 `list.json` 的时间（节流：播放中每 5 秒保存一次）。
+    /// 上次把播放进度写入 `list.json.gz` 的时间（节流：播放中每 5 秒保存一次）。
     last_pos_save: Instant,
-    /// 播放数据（独立文件 `data/list.json`）：播放列表、当前歌曲、播放模式，与设置分离。
+    /// 播放数据（独立文件 `data/list.json.gz`）：播放列表、当前歌曲、播放模式，与设置分离。
     list: config::PlaylistFile,
     // ---- 歌单 ----
     /// 歌单栏「新建」内联输入是否展开。
@@ -269,6 +312,27 @@ pub struct DMusic {
     last_pl_row_click: Option<(String, Instant)>,
     /// 右栏播放队列最近一次由哪个歌单载入（空串=全部；None=未标记来源）。
     queue_source: Option<String>,
+    // ---- 文件拖入 ----
+    /// 歌单栏（左栏歌单列表外框）最近一帧的矩形 (x, y, w, h)，用于判断投放点是否落在歌单栏内。
+    pl_rail_rect: Option<(f32, f32, f32, f32)>,
+    /// 歌曲列表栏（中栏外框）最近一帧的矩形 (x, y, w, h)，用于判断投放点是否落在歌单歌曲列表内。
+    pl_list_rect: Option<(f32, f32, f32, f32)>,
+    /// 歌曲列表滚动视口几何 (视口顶 y, 滚动偏移, 可见行数)，用于把投放纵坐标换算成插入行下标。
+    drop_list_geom: Option<(f32, f32, usize)>,
+    /// 是否有文件正悬停在主窗口上方（用于显示投放目标提示与高亮）。
+    drop_hovering: bool,
+    /// 悬停时松开会加入的目标歌单（`Some(名称)`）；`None` 表示会加入「全部」。
+    drop_hover_pl: Option<String>,
+    /// 悬停时投放点是否在歌曲列表栏内（用于高亮该栏并绘制插入指示线）。
+    drop_hover_on_list: bool,
+    /// 悬停时预计插入的可见行下标（`None` = 追加末尾或目标不是歌单）。
+    drop_hover_insert_vis: Option<usize>,
+    /// 拖入歌曲后的汇总确认弹窗状态。
+    drop_prompt: Option<DropPrompt>,
+    /// 拖入文件夹后的音源确认弹窗状态。
+    drop_folder: Option<DropFolderPrompt>,
+    /// 添加音源目录触发重扫后，待扫描完成再处理的同批音频文件 (文件列表, 目标歌单, 插入下标)。
+    drop_after_scan: Vec<(Vec<PathBuf>, Option<String>, Option<usize>)>,
 }
 
 impl DMusic {
@@ -381,6 +445,16 @@ impl DMusic {
             pl_hover: None,
             last_pl_row_click: None,
             queue_source: None,
+            pl_rail_rect: None,
+            pl_list_rect: None,
+            drop_list_geom: None,
+            drop_hovering: false,
+            drop_hover_pl: None,
+            drop_hover_on_list: false,
+            drop_hover_insert_vis: None,
+            drop_prompt: None,
+            drop_folder: None,
+            drop_after_scan: Vec::new(),
         };
         app.rebuild_sources();
         config::prune_audio_cache(&config::audio_cache_dir(), AUDIO_CACHE_MAX);
@@ -421,6 +495,8 @@ impl DMusic {
         match t.source {
             SourceRef::Local(i) => 1 + i,
             SourceRef::WebDav(i) => 1 + self.cfg.roots.len() + i,
+            // 外部单文件不属于任何音源选项：仅在「全部音源」下可见
+            SourceRef::External => usize::MAX,
         }
     }
 
@@ -450,6 +526,7 @@ impl DMusic {
                     .unwrap_or_default();
                 format!("WebDAV · {name}")
             }
+            SourceRef::External => "手动添加".to_string(),
         }
     }
 
@@ -508,7 +585,7 @@ impl DMusic {
         }
     }
 
-    /// 把 `list.json` 写盘（仅播放数据变化时调用，不动 `config.json`）。
+    /// 把 `list.json.gz` 写盘（仅播放数据变化时调用，不动 `config.json`）。
     fn save_list_data(&mut self) {
         if let Err(e) = config::save_list(&self.list) {
             log::error(format!("保存播放数据失败：{e}"));
@@ -516,7 +593,7 @@ impl DMusic {
         }
     }
 
-    /// 同步 `list.json` 里的当前播放歌曲条目。
+    /// 同步 `list.json.gz` 里的当前播放歌曲条目。
     fn sync_list_current(&mut self) {
         let entry = self
             .current
@@ -530,6 +607,51 @@ impl DMusic {
     }
 
     fn finish_scan(&mut self) {
+        // 启动（或重扫）后静默清理已失效的本地条目，并合并手动添加的外部单文件（外挂引用，不复制文件）。
+        let mut list_changed = self.prune_missing_local();
+        if self.merge_imports() {
+            list_changed = true;
+        }
+        self.resort_library();
+        self.resolve_playlist();
+        if let Some(cur) = self.current
+            && !self.lib_index.contains_key(&cur)
+        {
+            self.current = None;
+            self.player.stop();
+            self.lyrics = None;
+            self.lyric_idx = None;
+        }
+        // 注意：这里绝不能无条件 persist——扫描完成时 `playlist` 是刚从 `list.playlist`
+        // 解析出来的；若扫描结果为空（曲库暂时不可访问/尚未扫描），无条件 persist 会把
+        // `list.json.gz` 里保存的播放列表清空并写盘（重启后列表丢失的根因）。
+        if !self.library.is_empty() {
+            self.persist_playlist();
+        }
+        // 启动后恢复上次的当前歌曲（只加载为暂停态，不自动播放）。
+        if self.current.is_none() {
+            if let Some(entry) = self.list.current.clone() {
+                if let Some(id) = self
+                    .library
+                    .iter()
+                    .find(|t| t.source_key == entry.source && t.path == entry.path)
+                    .map(|t| t.id)
+                {
+                    self.restore_track(id);
+                } else {
+                    self.list.current = None;
+                    list_changed = true;
+                }
+            }
+        }
+        self.sync_list_current();
+        if list_changed {
+            self.save_list_data();
+        }
+    }
+
+    /// 按 歌手 / 专辑 / 歌名 / 路径 排序曲库并重建 `lib_index`。
+    fn resort_library(&mut self) {
         self.library.sort_by(|a, b| {
             let ka = (
                 a.artist.to_lowercase(),
@@ -549,38 +671,711 @@ impl DMusic {
         for (i, t) in self.library.iter().enumerate() {
             self.lib_index.insert(t.id, i);
         }
-        self.resolve_playlist();
-        if let Some(cur) = self.current
-            && !self.lib_index.contains_key(&cur)
-        {
-            self.current = None;
-            self.player.stop();
-            self.lyrics = None;
-            self.lyric_idx = None;
-        }
-        // 注意：这里绝不能无条件 persist——扫描完成时 `playlist` 是刚从 `list.playlist`
-        // 解析出来的；若扫描结果为空（曲库暂时不可访问/尚未扫描），无条件 persist 会把
-        // `list.json` 里保存的播放列表清空并写盘（重启后列表丢失的根因）。
-        if !self.library.is_empty() {
-            self.persist_playlist();
-        }
-        // 启动后恢复上次的当前歌曲（只加载为暂停态，不自动播放）。
-        if self.current.is_none() {
-            if let Some(entry) = self.list.current.clone() {
-                if let Some(id) = self
-                    .library
-                    .iter()
-                    .find(|t| t.source_key == entry.source && t.path == entry.path)
-                    .map(|t| t.id)
-                {
-                    self.restore_track(id);
-                } else {
-                    self.list.current = None;
-                    self.save_list_data();
+    }
+
+    /// 静默清理已失效的本地条目：本地音源下的文件、外部导入文件已不存在时，
+    /// 从歌单 / 播放队列 / 当前歌曲 / 导入记录里直接删除（不提示）。
+    /// 返回 `list.json.gz` 是否有变化。保守策略：本地音源根目录本身不可用（如移动硬盘未挂载）时
+    /// 保留该音源下的条目；WebDAV 等远程条目一律不动（可能只是暂时离线）。
+    fn prune_missing_local(&mut self) -> bool {
+        let keeps = |e: &config::PlaylistEntry| -> bool {
+            if let Some(root) = e.source.strip_prefix("local:") {
+                let root = root.trim();
+                if root.is_empty() || !Path::new(root).is_dir() {
+                    return true;
                 }
+                return Path::new(&e.path).is_file();
+            }
+            if e.source == library::EXTERNAL_SOURCE_KEY {
+                return Path::new(&e.path).is_file();
+            }
+            true
+        };
+        let mut changed = false;
+        let before = self.list.playlist.len();
+        self.list.playlist.retain(|e| keeps(e));
+        if self.list.playlist.len() != before {
+            changed = true;
+        }
+        if self.list.current.as_ref().is_some_and(|e| !keeps(e)) {
+            self.list.current = None;
+            changed = true;
+        }
+        for p in &mut self.list.playlists {
+            let before = p.tracks.len();
+            p.tracks.retain(|e| keeps(e));
+            if p.tracks.len() != before {
+                changed = true;
             }
         }
-        self.sync_list_current();
+        let before = self.list.imports.len();
+        self.list.imports.retain(|p| Path::new(p).is_file());
+        if self.list.imports.len() != before {
+            changed = true;
+        }
+        changed
+    }
+
+    /// 把 `imports` 里的外部单文件合并进曲库：不存在的静默剔除，已被本地音源扫描收录的
+    /// 移出 `imports`（避免重复条目）。返回 `list.json.gz` 是否有变化。
+    fn merge_imports(&mut self) -> bool {
+        if self.list.imports.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        let existing_keys: Vec<String> = self.library.iter().map(|t| path_key(&t.path)).collect();
+        let mut cache = MetaCache::load(&config::cache_path());
+        let mut cache_dirty = false;
+        let mut kept: Vec<String> = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        for raw in std::mem::take(&mut self.list.imports) {
+            let norm = config::normalize_local_path(&raw);
+            if norm.is_empty() {
+                changed = true;
+                continue;
+            }
+            let key = norm.to_lowercase();
+            if seen.contains(&key) {
+                changed = true;
+                continue;
+            }
+            seen.push(key.clone());
+            if existing_keys.contains(&key) {
+                // 已被本地音源扫描收录，无需再作为外部条目保留
+                changed = true;
+                continue;
+            }
+            if !Path::new(&norm).is_file() {
+                changed = true;
+                continue;
+            }
+            let parsed = library::parse_single_track(
+                SourceRef::External,
+                library::EXTERNAL_SOURCE_KEY,
+                Path::new(&norm),
+                &mut cache,
+            );
+            let Some(track) = parsed else {
+                changed = true;
+                continue;
+            };
+            cache_dirty = true;
+            self.library.push(track);
+            if norm != raw {
+                changed = true;
+            }
+            kept.push(norm);
+        }
+        self.list.imports = kept;
+        if !self.list.imports.is_empty() {
+            changed = true;
+        }
+        if cache_dirty {
+            let _ = cache.save(&config::cache_path());
+        }
+        changed
+    }
+
+    /// 文件是否位于某个已配置的本地音源目录内：返回最长匹配的音源下标。
+    fn root_index_for_path(&self, path_key: &str) -> Option<usize> {
+        let mut best: Option<(usize, usize)> = None;
+        for (i, r) in self.cfg.roots.iter().enumerate() {
+            let root = config::normalize_local_path(r).to_lowercase();
+            if root.is_empty() {
+                continue;
+            }
+            let prefix = if root.ends_with('\\') {
+                root.clone()
+            } else {
+                format!("{root}\\")
+            };
+            if path_key.starts_with(&prefix)
+                && best.is_none_or(|(_, len)| prefix.len() > len)
+            {
+                best = Some((i, prefix.len()));
+            }
+        }
+        best.map(|(i, _)| i)
+    }
+
+    /// 投放点是否落在歌单栏外框内。
+    fn point_in_rail(&self, px: f32, py: f32) -> bool {
+        self.pl_rail_rect
+            .is_some_and(|(x, y, w, h)| px >= x && px <= x + w && py >= y && py <= y + h)
+    }
+
+    /// 投放点是否落在中栏歌曲列表外框内。
+    fn point_in_list(&self, px: f32, py: f32) -> bool {
+        self.pl_list_rect
+            .is_some_and(|(x, y, w, h)| px >= x && px <= x + w && py >= y && py <= y + h)
+    }
+
+    /// 歌曲列表内投放纵坐标换算为可见行插入下标（0..=可见行数）：落在某行上半 → 插到该行前，下半 → 该行后。
+    fn drop_insert_visible(&self, py: f32) -> Option<usize> {
+        let (vp_top, offset, count) = self.drop_list_geom?;
+        Some(insert_index_for_y(py, vp_top, offset, SONG_ROW_H, count))
+    }
+
+    /// 投放点命中的目标：`(目标歌单 None=全部, 歌单内原始条目插入下标 None=末尾)`。
+    /// 当前选中自定义歌单且落点在歌单栏或歌曲列表栏内 → 加入该歌单；其余位置（选中「全部」、右侧歌词 / 队列区）→「全部」。
+    fn drop_target_at(&self, px: f32, py: f32) -> (Option<String>, Option<usize>) {
+        let active = self.active_playlist_key().to_string();
+        if active.is_empty() {
+            return (None, None);
+        }
+        let in_list = self.point_in_list(px, py);
+        if !in_list && !self.point_in_rail(px, py) {
+            return (None, None);
+        }
+        let raw = if in_list {
+            self.drop_insert_visible(py)
+                .map(|vis| self.playlist_raw_insert_index(&active, vis))
+        } else {
+            None
+        };
+        (Some(active), raw)
+    }
+
+    /// 把歌曲列表中的可见行插入下标换算为目标歌单 `tracks` 数组里的原始下标（跳过被搜索 / 音源筛选隐藏的条目）。
+    fn playlist_raw_insert_index(&self, pl: &str, vis_idx: usize) -> usize {
+        let Some(p) = self.list.playlists.iter().find(|p| p.name == pl) else {
+            return 0;
+        };
+        let visible = self.active_visible();
+        if vis_idx >= visible.len() {
+            return p.tracks.len();
+        }
+        let tid = self.library[visible[vis_idx]].id;
+        p.tracks
+            .iter()
+            .position(|e| library::track_id(&e.source, &e.path) == tid)
+            .unwrap_or(p.tracks.len())
+    }
+
+    /// 处理框架投递的拖入文件：当前选中自定义歌单且落点在歌单栏 / 歌曲列表栏 → 加进该歌单（可指定插入位置）；
+    /// 其余位置（选中「全部」、拖到歌词界面等）→ 加入「全部」并弹框询问是否立即播放。
+    fn handle_dropped_files(&mut self, ui: &mut Ui<'_>) {
+        let dropped: Vec<PathBuf> = ui.input().dropped.clone();
+        if dropped.is_empty() {
+            return;
+        }
+        // 已有弹窗打开时不叠加弹窗
+        let busy = self.drop_prompt.is_some()
+            || self.drop_folder.is_some()
+            || ui.is_dialog_open(DIALOG_SETTINGS)
+            || ui.is_dialog_open(DIALOG_LYRIC_SEARCH)
+            || ui.is_dialog_open(DIALOG_EDIT_META)
+            || ui.is_dialog_open(DIALOG_DELETE_PLAYLIST)
+            || ui.is_dialog_open(DIALOG_DETAILS)
+            || ui.is_dialog_open(DIALOG_PLAYLIST)
+            || ui.is_dialog_open(DIALOG_DROP_ADD)
+            || ui.is_dialog_open(DIALOG_DROP_FOLDER);
+        if busy {
+            self.toasts.push("请先关闭当前弹窗后再拖入文件".into());
+            return;
+        }
+        let (target_pl, insert_at) = match ui.input().pointer {
+            Some((px, py)) => self.drop_target_at(px, py),
+            None => (None, None),
+        };
+        let (dirs, files): (Vec<PathBuf>, Vec<PathBuf>) =
+            dropped.into_iter().partition(|p| p.is_dir());
+        if !dirs.is_empty() {
+            let mut norm_dirs: Vec<String> = Vec::new();
+            for d in &dirs {
+                let norm = config::normalize_local_path(&d.to_string_lossy());
+                if !norm.is_empty() && !norm_dirs.iter().any(|x| x.eq_ignore_ascii_case(&norm)) {
+                    norm_dirs.push(norm);
+                }
+            }
+            if !norm_dirs.is_empty() {
+                self.drop_folder = Some(DropFolderPrompt {
+                    dirs: norm_dirs,
+                    files,
+                    target_pl,
+                    insert_at,
+                });
+                ui.open_dialog(DIALOG_DROP_FOLDER);
+                return;
+            }
+        }
+        self.process_drop_files(ui, files, target_pl, insert_at);
+    }
+
+    /// 处理拖入的音频文件：分类（新增 / 重复跳过 / 同名不同质待确认）后落库或弹汇总确认框。
+    fn process_drop_files(
+        &mut self,
+        ui: &mut Ui<'_>,
+        files: Vec<PathBuf>,
+        target_pl: Option<String>,
+        insert_at: Option<usize>,
+    ) {
+        if files.is_empty() {
+            return;
+        }
+        let mut audio: Vec<PathBuf> = Vec::new();
+        let mut ignored = 0usize;
+        for f in files {
+            if library::is_audio_ext(&library::ext_lower(&f)) {
+                audio.push(f);
+            } else {
+                ignored += 1;
+            }
+        }
+        if ignored > 0 {
+            self.toasts.push(format!("已忽略 {ignored} 个非音频文件"));
+        }
+        if audio.is_empty() {
+            return;
+        }
+
+        let mut cache = MetaCache::load(&config::cache_path());
+        let mut cache_dirty = false;
+        let mut new_tracks: Vec<Track> = Vec::new();
+        let mut conflicts: Vec<DropConflict> = Vec::new();
+        let mut dups: Vec<String> = Vec::new();
+        let mut existing_ids: Vec<u64> = Vec::new();
+
+        for raw in &audio {
+            let norm = config::normalize_local_path(&raw.to_string_lossy());
+            if norm.is_empty() {
+                continue;
+            }
+            let key = norm.to_lowercase();
+            if !Path::new(&norm).is_file() {
+                continue;
+            }
+            // 1) 曲库已有同一文件（同路径）→ 已添加，跳过；歌单目标下补入歌单
+            if let Some(li) = self.library.iter().position(|t| path_key(&t.path) == key) {
+                let (tid, title) = (self.library[li].id, self.library[li].title.clone());
+                if let Some(pl) = &target_pl {
+                    if self.playlist_has_track(pl, tid) {
+                        dups.push(title);
+                    } else {
+                        existing_ids.push(tid);
+                    }
+                } else {
+                    dups.push(title);
+                }
+                continue;
+            }
+
+            // 2) 解析标签：在已配置音源目录内则归该音源，否则作为外部单文件（外挂引用）
+            let (source, source_key) = match self.root_index_for_path(&key) {
+                Some(ri) => (
+                    SourceRef::Local(ri),
+                    format!("local:{}", self.cfg.roots[ri].trim()),
+                ),
+                None => (
+                    SourceRef::External,
+                    library::EXTERNAL_SOURCE_KEY.to_string(),
+                ),
+            };
+            let Some(track) =
+                library::parse_single_track(source, &source_key, Path::new(&norm), &mut cache)
+            else {
+                continue;
+            };
+            cache_dirty = true;
+
+            // 3) 歌名 + 歌手相同：格式 / 音质全同视为重复，格式或音质不同则询问是否仍要添加
+            let (ti, ai) = song_key(&track);
+            let library_same = self.library.iter().find(|t| {
+                let (tj, aj) = song_key(t);
+                tj == ti && aj == ai && same_quality_key(t, &track)
+            });
+            if let Some(t) = library_same {
+                let (tid, title) = (t.id, t.title.clone());
+                if let Some(pl) = &target_pl {
+                    if self.playlist_has_track(pl, tid) {
+                        dups.push(title);
+                    } else {
+                        existing_ids.push(tid);
+                    }
+                } else {
+                    dups.push(title);
+                }
+                continue;
+            }
+            let batch_same = new_tracks.iter().any(|t| {
+                let (tj, aj) = song_key(t);
+                tj == ti && aj == ai && same_quality_key(t, &track)
+            });
+            if batch_same {
+                dups.push(track.title.clone());
+                continue;
+            }
+            let conflict_existing = self.library.iter().chain(new_tracks.iter()).find_map(|t| {
+                let (tj, aj) = song_key(t);
+                (tj == ti && aj == ai).then(|| quality_desc(t))
+            });
+            if let Some(existing) = conflict_existing {
+                conflicts.push(DropConflict {
+                    track,
+                    existing,
+                    checked: true,
+                });
+                continue;
+            }
+            new_tracks.push(track);
+        }
+        if cache_dirty {
+            let _ = cache.save(&config::cache_path());
+        }
+
+        // 目标为歌单：无同名冲突时直接落库并入歌单（不弹播放询问）
+        if let Some(pl) = target_pl.clone() {
+            if conflicts.is_empty() {
+                if new_tracks.is_empty() && existing_ids.is_empty() {
+                    let msg = if dups.is_empty() {
+                        "已添加，请勿重复添加".to_string()
+                    } else {
+                        format!("已添加，请勿重复添加（重复 {} 首）", dups.len())
+                    };
+                    self.toasts.push(msg);
+                    return;
+                }
+                let skipped = !dups.is_empty();
+                let added =
+                    self.commit_drop_items(Some(&pl), insert_at, new_tracks, existing_ids);
+                let mut msg = format!("已添加到歌单「{pl}」：{} 首", added.len());
+                if skipped {
+                    msg.push_str(&format!("（重复的已跳过 {} 首）", dups.len()));
+                }
+                self.toasts.push(msg);
+                return;
+            }
+            self.drop_prompt = Some(DropPrompt {
+                playlist: Some(pl),
+                insert_at,
+                new_tracks,
+                conflicts,
+                dups,
+                existing_ids,
+            });
+            ui.open_dialog(DIALOG_DROP_ADD);
+            return;
+        }
+
+        // 目标是「全部」：只要有可添加内容就弹批量汇总确认（立即播放 / 仅添加 / 取消）
+        if new_tracks.is_empty() && conflicts.is_empty() {
+            let msg = if dups.is_empty() {
+                "没有可添加的音频文件".to_string()
+            } else {
+                "已添加，请勿重复添加".to_string()
+            };
+            self.toasts.push(msg);
+            return;
+        }
+        self.drop_prompt = Some(DropPrompt {
+            playlist: None,
+            insert_at: None,
+            new_tracks,
+            conflicts,
+            dups,
+            existing_ids: Vec::new(),
+        });
+        ui.open_dialog(DIALOG_DROP_ADD);
+    }
+
+    /// 把拖入结果落库：`new_tracks` 加入曲库（外部文件记入 `imports`），`existing_ids` 为曲库已有曲目；
+    /// 若 `target_pl` 为 Some 则一并写入该歌单（`insert_at` 为原始条目插入下标，`None` = 末尾）。
+    /// 返回本次新加入曲库 / 歌单的曲目 id 列表。
+    fn commit_drop_items(
+        &mut self,
+        target_pl: Option<&str>,
+        insert_at: Option<usize>,
+        new_tracks: Vec<Track>,
+        existing_ids: Vec<u64>,
+    ) -> Vec<u64> {
+        let mut added_lib_ids: Vec<u64> = Vec::new();
+        let mut list_changed = false;
+        let mut lib_added = false;
+        for t in new_tracks {
+            let key = path_key(&t.path);
+            if self.library.iter().any(|x| path_key(&x.path) == key) {
+                continue;
+            }
+            if matches!(t.source, SourceRef::External)
+                && !self.list.imports.iter().any(|p| path_key(p) == key)
+            {
+                self.list.imports.push(t.path.clone());
+                list_changed = true;
+            }
+            let id = t.id;
+            self.library.push(t);
+            lib_added = true;
+            added_lib_ids.push(id);
+        }
+        if lib_added {
+            self.resort_library();
+        }
+        let Some(pl) = target_pl else {
+            if list_changed {
+                self.save_list_data();
+            }
+            return added_lib_ids;
+        };
+        let mut pl_ids: Vec<u64> = Vec::new();
+        let mut at = insert_at;
+        for id in existing_ids.into_iter().chain(added_lib_ids.iter().copied()) {
+            if self.playlist_has_track(pl, id) {
+                continue;
+            }
+            let Some(&li) = self.lib_index.get(&id) else {
+                continue;
+            };
+            let entry = self.library[li].playlist_entry();
+            let Some(p) = self.list.playlists.iter_mut().find(|p| p.name == pl) else {
+                self.toasts.push(format!("歌单不存在：{pl}"));
+                break;
+            };
+            match at {
+                Some(k) => {
+                    let k = k.min(p.tracks.len());
+                    p.tracks.insert(k, entry);
+                    at = Some(k + 1);
+                }
+                None => p.tracks.push(entry),
+            }
+            list_changed = true;
+            pl_ids.push(id);
+        }
+        if list_changed {
+            self.save_list_data();
+        }
+        pl_ids
+    }
+
+    /// 拖入歌曲后的汇总确认弹窗：新增 / 重复跳过 / 同名不同质（逐个勾选是否仍要添加），
+    /// 目标为「全部」时提供「立即播放 / 仅添加 / 取消」。
+    fn drop_add_dialog(&mut self, ui: &mut Ui<'_>) {
+        let Some(mut p) = self.drop_prompt.take() else {
+            return;
+        };
+        // 0 未选择，1 取消，2 仅添加 / 添加，3 立即播放
+        let mut act: u8 = 0;
+        let title = match &p.playlist {
+            Some(pl) => format!("添加到歌单「{pl}」"),
+            None => format!("添加到「{ALL_PLAYLIST_LABEL}」"),
+        };
+        let has_play_option = p.playlist.is_none();
+        let res = ui.dialog(DIALOG_DROP_ADD).title(title).w(460.0).children(|ui| {
+            let t = ui.theme();
+            if !p.new_tracks.is_empty() {
+                ui.text(format!("新增 {} 首", p.new_tracks.len()))
+                    .font_semibold()
+                    .text_sm();
+                let max_show = 8usize;
+                for tk in p.new_tracks.iter().take(max_show) {
+                    ui.text(format!("· {}", track_display_name(tk)))
+                        .text_sm()
+                        .muted()
+                        .truncate()
+                        .w_fill();
+                }
+                if p.new_tracks.len() > max_show {
+                    ui.text(format!("… 等共 {} 首", p.new_tracks.len()))
+                        .text_sm()
+                        .muted();
+                }
+            }
+            if !p.dups.is_empty() {
+                ui.text(format!(
+                    "已添加，请勿重复添加（已跳过 {} 首）：{}",
+                    p.dups.len(),
+                    sample_names(&p.dups, 3)
+                ))
+                .text_sm()
+                .muted()
+                .w_fill();
+            }
+            if !p.conflicts.is_empty() {
+                ui.separator();
+                ui.text("已有相同歌曲，是否仍要添加？（不会覆盖已有曲目）")
+                    .text_sm()
+                    .font_semibold()
+                    .text_color(t.brand())
+                    .w_fill();
+                for c in p.conflicts.iter_mut() {
+                    let label = format!(
+                        "{}（已有 {}，本次 {}）",
+                        track_display_name(&c.track),
+                        c.existing,
+                        quality_desc(&c.track)
+                    );
+                    ui.checkbox(&mut c.checked, label).w_fill();
+                }
+            }
+            ui.separator();
+            let will_add = !p.new_tracks.is_empty()
+                || !p.existing_ids.is_empty()
+                || p.conflicts.iter().any(|c| c.checked);
+            ui.row().w_fill().justify_end().gap(6).children(|ui| {
+                if ui.button("取消").outline().clicked() {
+                    act = 1;
+                    ui.close_dialog(DIALOG_DROP_ADD);
+                }
+                if has_play_option {
+                    if ui.button("仅添加").disabled(!will_add).clicked() {
+                        act = 2;
+                        ui.close_dialog(DIALOG_DROP_ADD);
+                    }
+                    if ui
+                        .button("立即播放")
+                        .primary()
+                        .disabled(!will_add)
+                        .clicked()
+                    {
+                        act = 3;
+                        ui.close_dialog(DIALOG_DROP_ADD);
+                    }
+                } else if ui
+                    .button("添加")
+                    .primary()
+                    .disabled(!will_add)
+                    .clicked()
+                {
+                    act = 2;
+                    ui.close_dialog(DIALOG_DROP_ADD);
+                }
+            });
+        });
+        // 弹窗仍打开（含本帧未操作）则保留状态；被 Esc / 点遮罩关闭则丢弃
+        if res.is_some() && act == 0 && ui.is_dialog_open(DIALOG_DROP_ADD) {
+            self.drop_prompt = Some(p);
+            return;
+        }
+        // 取消 / 被关闭：不做任何改动
+        if act == 0 || act == 1 {
+            return;
+        }
+        let chosen: Vec<Track> = p
+            .conflicts
+            .into_iter()
+            .filter(|c| c.checked)
+            .map(|c| c.track)
+            .collect();
+        let mut all_new = p.new_tracks;
+        all_new.extend(chosen);
+        let added_ids =
+            self.commit_drop_items(p.playlist.as_deref(), p.insert_at, all_new, p.existing_ids);
+        if let Some(pl) = p.playlist {
+            if !added_ids.is_empty() {
+                self.toasts
+                    .push(format!("已添加到歌单「{pl}」：{} 首", added_ids.len()));
+            } else {
+                self.toasts.push("已添加，请勿重复添加".into());
+            }
+            return;
+        }
+        if added_ids.is_empty() {
+            self.toasts.push("已添加，请勿重复添加".into());
+            return;
+        }
+        if act == 3 {
+            // 立即播放：追加到当前播放队列，并播放本次新增的第一首
+            let mut appended = false;
+            for id in &added_ids {
+                if !self.playlist.contains(id) {
+                    self.playlist.push(*id);
+                    appended = true;
+                }
+            }
+            if appended {
+                self.persist_playlist();
+                self.queue_source = None;
+            }
+            // 队列里已补入后立刻开播第一首
+            if let Some(&first) = added_ids.first() {
+                self.start_track(first);
+            }
+        } else {
+            self.toasts.push(format!("已添加 {} 首歌曲", added_ids.len()));
+        }
+    }
+
+    /// 拖入文件夹时的确认弹窗：确认则把目录加为本地音源并重扫，取消则继续处理同批音频文件。
+    fn drop_folder_dialog(&mut self, ui: &mut Ui<'_>) {
+        let Some(mut fp) = self.drop_folder.take() else {
+            return;
+        };
+        // 0 未选择，1 取消，2 确认添加
+        let mut act: u8 = 0;
+        let res = ui
+            .dialog(DIALOG_DROP_FOLDER)
+            .title("添加音源目录")
+            .w(460.0)
+            .children(|ui| {
+                ui.text(format!(
+                    "检测到拖入了 {} 个文件夹，是否添加为音源目录？",
+                    fp.dirs.len()
+                ))
+                .text_sm()
+                .w_fill();
+                ui.text("添加后会扫描其中的音频文件，可在设置中移除音源目录。")
+                    .text_sm()
+                    .muted()
+                    .w_fill();
+                for d in &fp.dirs {
+                    ui.text(d.clone())
+                        .text_sm()
+                        .selectable()
+                        .truncate()
+                        .w_fill();
+                }
+                ui.separator();
+                ui.row().w_fill().justify_end().gap(6).children(|ui| {
+                    if ui.button("取消").outline().clicked() {
+                        act = 1;
+                        ui.close_dialog(DIALOG_DROP_FOLDER);
+                    }
+                    if ui.button("添加为音源目录").primary().clicked() {
+                        act = 2;
+                        ui.close_dialog(DIALOG_DROP_FOLDER);
+                    }
+                });
+            });
+        if res.is_some() && act == 0 && ui.is_dialog_open(DIALOG_DROP_FOLDER) {
+            self.drop_folder = Some(fp);
+            return;
+        }
+        if act == 0 {
+            return;
+        }
+        let files = std::mem::take(&mut fp.files);
+        let target_pl = fp.target_pl.take();
+        let insert_at = fp.insert_at.take();
+        if act == 2 {
+            let mut added = 0usize;
+            for d in &fp.dirs {
+                let key = d.to_lowercase();
+                if !self
+                    .cfg
+                    .roots
+                    .iter()
+                    .any(|r| config::normalize_local_path(r).to_lowercase() == key)
+                {
+                    self.cfg.roots.push(d.clone());
+                    added += 1;
+                }
+            }
+            if added > 0 {
+                self.rebuild_sources();
+                self.save_cfg();
+                if !files.is_empty() {
+                    self.drop_after_scan.push((files, target_pl, insert_at));
+                }
+                self.start_scan();
+                self.toasts
+                    .push(format!("已添加 {added} 个音源目录，正在扫描"));
+                return;
+            }
+            self.toasts.push("该文件夹已在音源目录中".into());
+        }
+        if !files.is_empty() {
+            self.process_drop_files(ui, files, target_pl, insert_at);
+        }
     }
 
     fn save_cfg(&mut self) {
@@ -628,7 +1423,7 @@ impl DMusic {
         ui.open_dialog(DIALOG_SETTINGS);
     }
 
-    /// 把当前播放进度（秒）写入 `list.json`，供下次启动恢复当前歌曲后续播。
+    /// 把当前播放进度（秒）写入 `list.json.gz`，供下次启动恢复当前歌曲后续播。
     /// 仅在有当前歌曲且播放器状态有效、进度变化超过 0.05 秒时写盘。
     fn save_playback_position(&mut self) {
         if self.current.is_none() {
@@ -1356,7 +2151,7 @@ impl DMusic {
             SongMenuAction::OpenDir { id } => {
                 if let Some(&li) = self.lib_index.get(&id)
                     && let Some(t) = self.library.get(li)
-                    && matches!(t.source, SourceRef::Local(_))
+                    && t.source.is_local_file()
                 {
                     win::reveal_in_explorer(&t.path);
                 }
@@ -1388,7 +2183,7 @@ impl DMusic {
             return;
         };
         self.details_track = Some(id);
-        self.details_tech = if matches!(tr.source, SourceRef::Local(_)) {
+        self.details_tech = if tr.source.is_local_file() {
             Some(library::read_tech_info(Path::new(&tr.path)))
         } else {
             None
@@ -1411,7 +2206,7 @@ impl DMusic {
         };
         let track = self.library[idx].clone();
         self.current = Some(id);
-        // 切歌/重播从头开始：清掉 list.json 里上一首的进度（切换后立即落盘）；
+        // 切歌/重播从头开始：清掉 list.json.gz 里上一首的进度（切换后立即落盘）；
         // 启动恢复（autoplay=false）保留 `list.position` 用于续播。
         let had_saved_pos = self.list.position > 0.001;
         if autoplay {
@@ -1469,7 +2264,7 @@ impl DMusic {
         if !autoplay {
             // 恢复上次当前歌曲：本地文件加载为暂停态，等用户点播放；WebDAV 仅缓存命中时加载。
             match track.source {
-                SourceRef::Local(_) => {
+                SourceRef::Local(_) | SourceRef::External => {
                     self.dl_token += 1;
                     self.dl = None;
                     self.player.load_paused(&track.path, resume_pos);
@@ -1495,7 +2290,7 @@ impl DMusic {
         // - WebDAV 曲目：先流式下载到本地缓存再播放（缓存命中则直接播放）。
         //   Media Foundation 的 HTTP 流在 FLAC 上拖动进度会报 DecodingError，本地文件则完全正常。
         match track.source {
-            SourceRef::Local(_) => {
+            SourceRef::Local(_) | SourceRef::External => {
                 self.dl_token += 1;
                 self.dl = None;
                 self.player.open(&track.path);
@@ -1888,7 +2683,7 @@ impl DMusic {
             self.slider_pos = snap.position.clamp(0.0, dur);
         }
 
-        // 定时保存播放进度（秒）到 list.json（每 5 秒一次，仅进度有变化时写盘）：
+        // 定时保存播放进度（秒）到 list.json.gz（每 5 秒一次，仅进度有变化时写盘）：
         // 正常退出时由 `cfg_save_now` 再强制保存一次；播完则归零，下次从头播放。
         if self.last_pos_save.elapsed() >= Duration::from_secs(5) {
             if snap.state == ST_ENDED {
@@ -1980,6 +2775,16 @@ impl DMusic {
                 let count = self.active_visible().len();
                 ui.text(format!("{count} 首")).muted().text_sm();
                 ui.spacer();
+                if self.drop_hovering {
+                    let hint = match (&self.drop_hover_pl, self.drop_hover_insert_vis) {
+                        (Some(pl), Some(ins)) => {
+                            format!("松开插入到歌单「{pl}」第 {} 位", ins + 1)
+                        }
+                        (Some(pl), None) => format!("松开加入歌单「{pl}」"),
+                        (None, _) => format!("松开添加到「{ALL_PLAYLIST_LABEL}」"),
+                    };
+                    ui.text(hint).text_sm().text_color(t.brand());
+                }
                 if self.scanning {
                     ui.spinner();
                     let (done, total, label) = &self.scan_progress;
@@ -2207,15 +3012,31 @@ impl DMusic {
         let mut cancel_new = false;
         let mut hovered_now: Option<String> = None;
         self.pl_input_focused = false;
+        // 拖入高亮：有文件悬停在歌单栏且松开会加入当前选中的自定义歌单时高亮整个歌单栏
+        let drop_target =
+            self.drop_hovering && self.drop_hover_pl.is_some() && !self.drop_hover_on_list;
 
-        ui.column()
+        let rail = ui
+            .column()
             .w(150)
             .h_fill()
             .rounded(12.0)
-            .bg(t.surface)
+            .bg(if drop_target { t.accent_soft() } else { t.surface })
             .shadow(14, 3, t.shadow)
-            .overflow_hidden()
-            .children(|ui| {
+            .overflow_hidden();
+        let rail = if drop_target {
+            rail.border(1.5, t.brand())
+        } else {
+            rail
+        };
+        let (_, rail_resp) = rail.children_with_response(|ui| {
+                if drop_target {
+                    ui.container(Style::row().w_fill().px(10).pt(8)).children(|ui| {
+                        ui.text("松开加入此歌单")
+                            .text_sm()
+                            .text_color(t.brand());
+                    });
+                }
                 ui.row()
                     .w_fill()
                     .px(10)
@@ -2341,6 +3162,9 @@ impl DMusic {
                     });
                 });
             });
+        // 记录歌单栏外框矩形，供拖入命中判断（下一帧使用）
+        let rail_rect = rail_resp.rect();
+        self.pl_rail_rect = Some((rail_rect.x, rail_rect.y, rail_rect.w, rail_rect.h));
 
         // 新建输入：确认 / 取消
         if create {
@@ -2427,14 +3251,24 @@ impl DMusic {
             .current
             .is_some_and(|id| visible.iter().any(|&li| self.library[li].id == id));
 
-        ui.column()
+        // 拖入高亮：文件悬停在歌曲列表栏内且会加入当前自定义歌单时，高亮整个歌曲列表栏
+        let drop_here = self.drop_hovering
+            && self.drop_hover_on_list
+            && self.drop_hover_pl.is_some();
+        let pane = ui
+            .column()
             .w(300)
             .h_fill()
             .rounded(12.0)
-            .bg(t.surface)
+            .bg(if drop_here { t.accent_soft() } else { t.surface })
             .shadow(14, 3, t.shadow)
-            .overflow_hidden()
-            .children(|ui| {
+            .overflow_hidden();
+        let pane = if drop_here {
+            pane.border(1.5, t.brand())
+        } else {
+            pane
+        };
+        let (_, pane_resp) = pane.children_with_response(|ui| {
                 ui.row()
                     .w_fill()
                     .px(14)
@@ -2556,7 +3390,37 @@ impl DMusic {
                     let mut click_play: Option<usize> = None;
                     let mut menu_act: Option<SongMenuAction> = None;
                     let current = self.current;
-                    let list_resp = ui.list(visible.len()).row_height(58).fill().show(|ui, row| {
+                    // 拖入悬停时在列表中显示插入位置指示线（仅自定义歌单目标）
+                    let hover_insert = if drop_here && in_custom_pl {
+                        self.drop_hover_insert_vis
+                    } else {
+                        None
+                    };
+                    let row_count = visible.len();
+                    let list_resp = ui.list(visible.len()).row_height(SONG_ROW_H).fill().show(|ui, row| {
+                        if let Some(ins) = hover_insert {
+                            if row == ins && ins < row_count {
+                                ui.container(
+                                    Style::row()
+                                        .absolute()
+                                        .top(0.0)
+                                        .inset_x(0.0)
+                                        .h(2.0)
+                                        .bg(t.brand()),
+                                )
+                                .children(|_| {});
+                            } else if ins == row_count && row + 1 == row_count {
+                                ui.container(
+                                    Style::row()
+                                        .absolute()
+                                        .bottom(0.0)
+                                        .inset_x(0.0)
+                                        .h(2.0)
+                                        .bg(t.brand()),
+                                )
+                                .children(|_| {});
+                            }
+                        }
                         let li = visible[row];
                         let (track_id, title, sub, fmt, has_lyrics, is_local, dur_txt, size) = {
                             let track = &self.library[li];
@@ -2566,7 +3430,7 @@ impl DMusic {
                                 track.subtitle(),
                                 track.format.clone(),
                                 !matches!(track.lyrics, LyricsSource::None),
-                                matches!(track.source, SourceRef::Local(_)),
+                                track.source.is_local_file(),
                                 if track.duration > 0.0 {
                                     fmt_time(track.duration)
                                 } else {
@@ -2751,6 +3615,12 @@ impl DMusic {
                             click_play = Some(li);
                         }
                     });
+                    // 记录列表滚动视口几何，供拖入时把投放纵坐标换算成插入行下标（下一帧使用）
+                    if let (Some(m), Some(vp)) =
+                        (ui.scroll_metrics(&list_resp), ui.scroll_viewport(&list_resp))
+                    {
+                        self.drop_list_geom = Some((vp.y, m.offset, row_count));
+                    }
                     if self.lib_locate_pending {
                         if let Some(_row) = current.and_then(|id| {
                             visible.iter().position(|&li| self.library[li].id == id)
@@ -2798,6 +3668,9 @@ impl DMusic {
                     }
                 }
             });
+        // 记录歌曲列表栏外框矩形，供拖入命中判断（下一帧使用）
+        let pane_rect = pane_resp.rect();
+        self.pl_list_rect = Some((pane_rect.x, pane_rect.y, pane_rect.w, pane_rect.h));
     }
 
     // -----------------------------------------------------------------------
@@ -3182,7 +4055,7 @@ impl DMusic {
                     // 当前播放曲目的「⋯」菜单：与左栏歌曲菜单一致（添加到歌单 / 搜索替换歌词 / 打开所在目录）。
                     if let Some(track) = cur.clone() {
                         let track_id = track.id;
-                        let is_local = matches!(track.source, SourceRef::Local(_));
+                        let is_local = track.source.is_local_file();
                         let added: Vec<(String, bool)> = self
                             .list
                             .playlists
@@ -3242,7 +4115,7 @@ impl DMusic {
                 });
 
                 if let Some(track) = &cur {
-                    // 底行固定显示：音质 · 大小 · 来源 · 文件名（缺项省略）；
+                    // 底行固定显示：格式 · 音质 · 大小 · 来源 · 文件名（缺项省略）；
                     // 当前远程曲目正在缓冲时改为显示缓冲进度（强调色）。
                     if let Some(dl) = &self.dl
                         && Some(dl.id) == self.current
@@ -3264,6 +4137,9 @@ impl DMusic {
                             .text_align(Align::Center);
                     } else {
                         let mut parts: Vec<String> = Vec::new();
+                        if !track.format.is_empty() {
+                            parts.push(track.format.clone());
+                        }
                         if !track.quality.is_empty() {
                             parts.push(track.quality.clone());
                         }
@@ -4629,8 +5505,8 @@ impl DMusic {
                 ui.separator();
                 ui.column().w_fill().gap(4).children(|ui| {
                     ui.text("音频参数").font_semibold().text_sm();
-                    match (&tr.source, &tech) {
-                        (SourceRef::Local(_), Some(Ok(ti))) => {
+                    match (tr.source.is_local_file(), &tech) {
+                        (true, Some(Ok(ti))) => {
                             detail_row(ui, "编码/类型", or_dash(&ti.codec));
                             let bd = ti
                                 .bit_depth
@@ -4667,17 +5543,17 @@ impl DMusic {
                             };
                             detail_row(ui, "文件时长", &ldur);
                         }
-                        (SourceRef::Local(_), Some(Err(e))) => {
+                        (true, Some(Err(e))) => {
                             ui.text(format!("读取本地文件技术参数失败：{e}"))
                                 .text_sm()
                                 .text_color(t.danger_text())
                                 .selectable()
                                 .w_fill();
                         }
-                        (SourceRef::Local(_), None) => {
+                        (true, None) => {
                             ui.text("未读取到技术参数").muted().text_sm();
                         }
-                        (SourceRef::WebDav(_), _) => {
+                        (false, _) => {
                             ui.text("远程（WebDAV）曲目仅显示曲库记录信息，不现场读取文件技术参数")
                                 .muted()
                                 .text_sm()
@@ -5108,6 +5984,83 @@ fn or_dash(s: &str) -> &str {
     if s.trim().is_empty() { "—" } else { s }
 }
 
+/// 文件路径比较键：路径归一化后转小写（Windows 文件系统大小写不敏感）。
+fn path_key(path: &str) -> String {
+    config::normalize_local_path(path).to_lowercase()
+}
+
+/// 把投放纵坐标换算成歌曲列表的插入行下标（`0..=count`）。
+/// `pointer_y` 为窗口逻辑像素纵坐标，`vp_top` 为列表滚动视口顶边，`scroll_offset` 为已滚动距离。
+/// 落在某行上半 → 插到该行之前；下半 → 插到该行之后。
+fn insert_index_for_y(
+    pointer_y: f32,
+    vp_top: f32,
+    scroll_offset: f32,
+    row_h: f32,
+    count: usize,
+) -> usize {
+    if row_h <= 0.0 {
+        return count;
+    }
+    let rel = pointer_y - vp_top + scroll_offset;
+    let idx = ((rel / row_h) + 0.5).floor();
+    if idx <= 0.0 {
+        0
+    } else {
+        (idx as usize).min(count)
+    }
+}
+
+/// 歌名 + 歌手的规范化比较键（去首尾空白、小写）。
+fn song_key(t: &Track) -> (String, String) {
+    (t.title.trim().to_lowercase(), t.artist.trim().to_lowercase())
+}
+
+/// 格式与音质是否完全一致（忽略大小写与首尾空白）。
+fn same_quality_key(a: &Track, b: &Track) -> bool {
+    a.format.trim().eq_ignore_ascii_case(b.format.trim())
+        && a.quality.trim().eq_ignore_ascii_case(b.quality.trim())
+}
+
+/// 展示用「格式 · 音质」，缺项时回退。
+fn quality_desc(t: &Track) -> String {
+    let f = t.format.trim();
+    let q = t.quality.trim();
+    match (f.is_empty(), q.is_empty()) {
+        (false, false) => format!("{f} · {q}"),
+        (false, true) => f.to_string(),
+        (true, false) => q.to_string(),
+        (true, true) => "未知音质".to_string(),
+    }
+}
+
+/// 展示用「歌手 - 歌名」，缺项时回退。
+fn track_display_name(t: &Track) -> String {
+    let artist = t.artist.trim();
+    let title = t.title.trim();
+    if artist.is_empty() {
+        title.to_string()
+    } else if title.is_empty() {
+        artist.to_string()
+    } else {
+        format!("{artist} - {title}")
+    }
+}
+
+/// 弹窗内展示若干名称，超出 `max` 个用省略号收尾。
+fn sample_names(names: &[String], max: usize) -> String {
+    let mut s = names
+        .iter()
+        .take(max)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("、");
+    if names.len() > max {
+        s.push_str(" 等");
+    }
+    s
+}
+
 fn tag(ui: &mut Ui<'_>, text: &str, color: Color) {
     ui.container(
         Style::row()
@@ -5246,6 +6199,48 @@ impl App for DMusic {
 
         self.poll(ui);
 
+        // 文件拖入：读取框架投递的路径与投放坐标，按落点加入当前选中歌单或「全部」。
+        self.handle_dropped_files(ui);
+        // 与「添加音源目录」同批拖入的音频文件，等重扫完成后再处理。
+        if !self.scanning && !self.drop_after_scan.is_empty() {
+            let pending = std::mem::take(&mut self.drop_after_scan);
+            for (files, target, insert_at) in pending {
+                self.process_drop_files(ui, files, target, insert_at);
+            }
+        }
+        // 悬停高亮：用上一帧记录的歌单栏 / 歌曲列表栏矩形判断投放目标，随后清空并在绘制时重新记录。
+        {
+            let hovering = ui.input().file_hover;
+            self.drop_hovering = hovering;
+            let (pl, ins) = if hovering {
+                match ui.input().pointer {
+                    Some((px, py)) => {
+                        let in_list = self.point_in_list(px, py);
+                        let (pl, _raw) = self.drop_target_at(px, py);
+                        let vis = if pl.is_some() && in_list {
+                            self.drop_insert_visible(py)
+                        } else {
+                            None
+                        };
+                        (pl, vis)
+                    }
+                    None => (None, None),
+                }
+            } else {
+                (None, None)
+            };
+            self.drop_hover_on_list = hovering
+                && ui
+                    .input()
+                    .pointer
+                    .is_some_and(|(px, py)| self.point_in_list(px, py));
+            self.drop_hover_pl = pl;
+            self.drop_hover_insert_vis = ins;
+            self.pl_rail_rect = None;
+            self.pl_list_rect = None;
+            self.drop_list_geom = None;
+        }
+
         // 录制全局快捷键优先拦截本帧按键，避免触发窗口内快捷键或关闭弹窗
         if self.hk_recording.is_some() {
             self.capture_hotkey_input(ui);
@@ -5259,7 +6254,9 @@ impl App for DMusic {
             || ui.is_dialog_open(DIALOG_EDIT_META)
             || ui.is_dialog_open(DIALOG_DELETE_PLAYLIST)
             || ui.is_dialog_open(DIALOG_DETAILS)
-            || ui.is_dialog_open(DIALOG_PLAYLIST);
+            || ui.is_dialog_open(DIALOG_PLAYLIST)
+            || ui.is_dialog_open(DIALOG_DROP_ADD)
+            || ui.is_dialog_open(DIALOG_DROP_FOLDER);
         if !dialog_open && ui.take_key(Key::F11) {
             self.toggle_lyric_full();
         }
@@ -5326,6 +6323,8 @@ impl App for DMusic {
         self.delete_playlist_dialog(ui);
         self.details_dialog(ui);
         self.playlist_sheet(ui);
+        self.drop_add_dialog(ui);
+        self.drop_folder_dialog(ui);
 
         let toasts = std::mem::take(&mut self.toasts);
         for msg in toasts {
@@ -5620,7 +6619,28 @@ fn fmt_bytes(n: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::fmt_thousands;
+    use super::{fmt_thousands, path_key, sample_names, song_key, quality_desc, same_quality_key, track_display_name};
+    use crate::library::{SourceRef, Track};
+
+    fn track(title: &str, artist: &str, format: &str, quality: &str) -> Track {
+        Track {
+            id: 1,
+            source: SourceRef::External,
+            source_key: "file:".into(),
+            path: "C:\\a.flac".into(),
+            file_name: "a.flac".into(),
+            dir_name: "Music".into(),
+            title: title.into(),
+            artist: artist.into(),
+            album: String::new(),
+            duration: 1.0,
+            format: format.into(),
+            quality: quality.into(),
+            lyrics: crate::library::LyricsSource::None,
+            has_cover: false,
+            size: 1,
+        }
+    }
 
     #[test]
     fn thousands_separator() {
@@ -5628,6 +6648,42 @@ mod tests {
         assert_eq!(fmt_thousands(999), "999");
         assert_eq!(fmt_thousands(1000), "1,000");
         assert_eq!(fmt_thousands(47185920), "47,185,920");
+    }
+
+    #[test]
+    fn drag_drop_duplicate_keys() {
+        // 路径比较键：归一化 + 小写（大小写不敏感）
+        assert_eq!(path_key("D:/Music//A.FLAC"), "d:\\music\\a.flac");
+        // 歌名 / 歌手比较键：去空白 + 小写
+        let a = track(" 晴天 ", "周杰伦", "FLAC", "24bit/96kHz");
+        let b = track("晴天", "周杰伦", "flac", "24bit/96KHz");
+        let c = track("晴天", "周杰伦", "MP3", "320kbps");
+        assert_eq!(song_key(&a), song_key(&b));
+        assert!(same_quality_key(&a, &b));
+        // 同歌名歌手但格式 / 音质不同 → 视为同名冲突而非重复
+        assert!(!same_quality_key(&a, &c));
+        assert_eq!(quality_desc(&c), "MP3 · 320kbps");
+        assert_eq!(quality_desc(&track("x", "y", "", "")), "未知音质");
+        assert_eq!(track_display_name(&a), "周杰伦 - 晴天");
+        assert_eq!(track_display_name(&track("只有歌名", "", "MP3", "")), "只有歌名");
+        assert_eq!(sample_names(&["a".into(), "b".into(), "c".into(), "d".into()], 3), "a、b、c 等");
+        assert_eq!(sample_names(&["a".into()], 3), "a");
+    }
+
+    #[test]
+    fn drag_drop_insert_index() {
+        use super::insert_index_for_y;
+        // 第 0 行上半 → 插到最前；下半 → 插到第 0 行之后
+        assert_eq!(insert_index_for_y(110.0, 100.0, 0.0, 58.0, 5), 0);
+        assert_eq!(insert_index_for_y(140.0, 100.0, 0.0, 58.0, 5), 1);
+        // 第 2 行顶部 → 插到第 2 行之前
+        assert_eq!(insert_index_for_y(216.0, 100.0, 0.0, 58.0, 5), 2);
+        // 已向下滚动 116 像素（2 行）：视口顶部对应第 2 行
+        assert_eq!(insert_index_for_y(100.0, 100.0, 116.0, 58.0, 8), 2);
+        assert_eq!(insert_index_for_y(129.0, 100.0, 116.0, 58.0, 8), 3);
+        // 视口上方（列表表头）→ 0；超出末尾 → 夹到 count
+        assert_eq!(insert_index_for_y(50.0, 100.0, 0.0, 58.0, 5), 0);
+        assert_eq!(insert_index_for_y(9999.0, 100.0, 0.0, 58.0, 5), 5);
     }
 }
 

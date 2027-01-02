@@ -22,6 +22,18 @@ const MAX_DEPTH: usize = 12;
 pub enum SourceRef {
     Local(usize),
     WebDav(usize),
+    /// 手动添加（拖入）的外部单文件：不在任何配置的本地音源目录内，按绝对路径引用、不复制原文件。
+    External,
+}
+
+/// 外部单文件曲目的 `source_key`（同时作为其歌单条目的 `source` 字段）。
+pub const EXTERNAL_SOURCE_KEY: &str = "file:";
+
+impl SourceRef {
+    /// 是否本地磁盘文件：可直接读写标签 / 内嵌封面 / 同目录歌词，并直接交给播放器打开。
+    pub fn is_local_file(self) -> bool {
+        matches!(self, SourceRef::Local(_) | SourceRef::External)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -136,7 +148,7 @@ pub fn format_label(ext: &str) -> String {
     }
 }
 
-fn quality_label(ext: &str, bit_depth: Option<u8>, sample_rate: Option<u32>, bitrate: Option<u32>) -> String {
+fn quality_label(ext: &str, bit_depth: Option<u8>, sample_rate: Option<u32>, bitrate_kbps: Option<u32>) -> String {
     if matches!(ext, "flac" | "wav" | "ape")
         && let (Some(bd), Some(sr)) = (bit_depth, sample_rate)
         && bd > 0
@@ -149,10 +161,11 @@ fn quality_label(ext: &str, bit_depth: Option<u8>, sample_rate: Option<u32>, bit
         };
         return format!("{bd}bit/{sr_txt}");
     }
-    if let Some(br) = bitrate
+    // lofty 的 FileProperties::audio_bitrate / overall_bitrate 单位本身就是 kbps，直接显示，不能再除以 1000。
+    if let Some(br) = bitrate_kbps
         && br > 0
     {
-        return format!("{}kbps", ((br as f64) / 1000.0).round() as u32);
+        return format!("{br}kbps");
     }
     if let (Some(bd), Some(sr)) = (bit_depth, sample_rate)
         && bd > 0
@@ -238,10 +251,16 @@ pub fn decode_text(bytes: &[u8]) -> String {
 // ---------------------------------------------------------------------------
 // 元数据缓存
 
+/// 元数据解析规则版本。v2：修正 MP3 / AAC 等有损格式的音质显示（lofty 码率单位是 kbps，旧版误当 bps 除 1000 得到 0kbps）。
+const META_CACHE_VERSION: u8 = 2;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CachedMeta {
     pub mtime_ms: u64,
     pub size: u64,
+    /// 元数据解析规则版本：低于 [`META_CACHE_VERSION`] 的缓存条目视为过期，重新解析后回写。
+    #[serde(default)]
+    pub qv: u8,
     pub title: String,
     pub artist: String,
     pub album: String,
@@ -261,10 +280,19 @@ pub struct MetaCache {
 
 impl MetaCache {
     pub fn load(path: &Path) -> Self {
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        if let Some(c) = crate::config::read_json_text(path)
+            .and_then(|s| serde_json::from_str::<Self>(&s).ok())
+        {
+            return c;
+        }
+        // 兼容旧版未压缩 cache.json：读入后随下一次保存转成 .gz。
+        if let Some(legacy) = crate::config::legacy_of_gz(path)
+            && let Some(c) = crate::config::read_json_text(&legacy)
+                .and_then(|s| serde_json::from_str::<Self>(&s).ok())
+        {
+            return c;
+        }
+        Self::default()
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
@@ -272,7 +300,14 @@ impl MetaCache {
             let _ = fs::create_dir_all(parent);
         }
         let s = serde_json::to_string(self).map_err(|e| e.to_string())?;
-        fs::write(path, s).map_err(|e| e.to_string())
+        crate::config::write_json_gz_atomic(path, &s)?;
+        // 迁移完成：清掉旧的未压缩缓存（可重建，无需保留）。
+        if let Some(legacy) = crate::config::legacy_of_gz(path)
+            && legacy.is_file()
+        {
+            let _ = fs::remove_file(&legacy);
+        }
+        Ok(())
     }
 }
 
@@ -398,7 +433,23 @@ fn walk_audio(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
 }
 
 fn scan_local_file(root_idx: usize, root: &str, path: &Path, cache: &mut MetaCache) -> Option<Track> {
+    let source_key = format!("local:{}", root.trim());
+    parse_single_track(SourceRef::Local(root_idx), &source_key, path, cache)
+}
+
+/// 解析单个本地音频文件为曲目（扫描本地音源与手动添加外部单文件共用）。
+/// `source` / `source_key` 决定曲目归属：音源目录内的用 `SourceRef::Local(i)` + `local:<根目录>`，
+/// 拖入的外部单文件用 `SourceRef::External` + [`EXTERNAL_SOURCE_KEY`]。
+pub fn parse_single_track(
+    source: SourceRef,
+    source_key: &str,
+    path: &Path,
+    cache: &mut MetaCache,
+) -> Option<Track> {
     let meta_fs = fs::metadata(path).ok()?;
+    if !meta_fs.is_file() {
+        return None;
+    }
     let size = meta_fs.len();
     let mtime_ms = meta_fs
         .modified()
@@ -425,7 +476,7 @@ fn scan_local_file(root_idx: usize, root: &str, path: &Path, cache: &mut MetaCac
     let cached = cache
         .entries
         .get(&path_str)
-        .filter(|c| c.mtime_ms == mtime_ms && c.size == size)
+        .filter(|c| c.mtime_ms == mtime_ms && c.size == size && c.qv >= META_CACHE_VERSION)
         .cloned();
 
     let meta = match cached {
@@ -441,8 +492,7 @@ fn scan_local_file(root_idx: usize, root: &str, path: &Path, cache: &mut MetaCac
         }
     };
 
-    let source_key = format!("local:{}", root.trim());
-    let id = track_id(&source_key, &path_str);
+    let id = track_id(source_key, &path_str);
 
     let lyrics = if let Some(text) = find_lrc_text(path) {
         LyricsSource::Text(text)
@@ -454,8 +504,8 @@ fn scan_local_file(root_idx: usize, root: &str, path: &Path, cache: &mut MetaCac
 
     Some(Track {
         id,
-        source: SourceRef::Local(root_idx),
-        source_key,
+        source,
+        source_key: source_key.to_string(),
         path: path_str,
         file_name,
         dir_name,
@@ -517,6 +567,7 @@ fn parse_audio_meta(path: &Path, mtime_ms: u64, size: u64) -> CachedMeta {
     let mut m = CachedMeta {
         mtime_ms,
         size,
+        qv: META_CACHE_VERSION,
         ..Default::default()
     };
     let ext = ext_lower(path);
@@ -713,7 +764,7 @@ pub fn read_tech_info(path: &Path) -> Result<TechInfo, String> {
 
 /// 读取内嵌封面并解码为位图（本地歌曲）。只应在后台线程调用。
 pub fn load_cover(track: &Track) -> Option<Bitmap> {
-    if !track.has_cover || !matches!(track.source, SourceRef::Local(_)) {
+    if !track.has_cover || !track.source.is_local_file() {
         return None;
     }
     let tf = read_tagged(Path::new(&track.path))?;
@@ -794,5 +845,19 @@ mod tests {
     fn decode_gbk() {
         let (bytes, _, _) = encoding_rs::GB18030.encode("周杰伦");
         assert_eq!(decode_text(&bytes), "周杰伦");
+    }
+
+    #[test]
+    fn quality_label_kbps_and_lossless() {
+        // lofty 的码率字段单位就是 kbps，不能再除以 1000
+        assert_eq!(quality_label("mp3", None, Some(44100), Some(263)), "263kbps");
+        assert_eq!(quality_label("mp3", None, Some(44100), Some(320)), "320kbps");
+        assert_eq!(quality_label("m4a", None, Some(44100), Some(128)), "128kbps");
+        // MP3 码率为 0 时回退位深/采样率，不显示 0kbps
+        assert_eq!(quality_label("mp3", Some(16), Some(44100), Some(0)), "16bit/44.1kHz");
+        // 无损格式优先显示位深 / 采样率
+        assert_eq!(quality_label("flac", Some(24), Some(96000), Some(900)), "24bit/96kHz");
+        assert_eq!(quality_label("flac", Some(16), Some(44100), Some(1000)), "16bit/44.1kHz");
+        assert_eq!(quality_label("mp3", None, None, None), "");
     }
 }

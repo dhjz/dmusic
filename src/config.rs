@@ -1,10 +1,16 @@
 //! 配置与缓存文件的读写：全部放在 exe 同目录的 `data/` 目录下
-//! （`data/config.json`、`data/list.json`、`data/cache.json`、`data/cache/`、`data/update/`、`data/logs/`）。
-//! `config.json` 只放设置；播放数据（播放列表 / 当前歌曲 / 播放模式）独立存 `list.json`。
+//! （`data/config.json`、`data/list.json.gz`、`data/cache.json.gz`、`data/cache/`、`data/update/`、`data/logs/`）。
+//! `config.json` 只放设置；播放数据（播放列表 / 当前歌曲 / 播放模式）独立存 `list.json.gz`；
+//! 列表与缓存都是 gzip 压缩的 JSON（L3），外部压缩软件可直接解压查看或重新压缩，旧版未压缩的
+//! `list.json` / `cache.json` 读取时自动兼容并转成 `.gz`。
 
 use crate::theme::ThemeMode;
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -83,7 +89,7 @@ pub struct PlaylistDef {
     pub tracks: Vec<PlaylistEntry>,
 }
 
-/// 播放数据文件（`data/list.json`）：与设置分离，存播放列表、当前播放歌曲与播放模式。
+/// 播放数据文件（`data/list.json.gz`，gzip 压缩的 JSON）：与设置分离，存播放列表、当前播放歌曲与播放模式。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlaylistFile {
@@ -96,6 +102,9 @@ pub struct PlaylistFile {
     pub playlists: Vec<PlaylistDef>,
     /// 当前选中的歌单名称；空字符串表示内置「全部」。
     pub active_playlist: String,
+    /// 手动添加（拖入）的外部单文件曲目：文件绝对路径（不复制原文件，仅引用）。
+    /// 曲库扫描完成后合并；文件已不存在时静默移除（同时从歌单与播放队列清理）。
+    pub imports: Vec<String>,
 }
 
 /// 主窗口默认尺寸与允许范围（逻辑像素）：记住上次大小，启动时居中。
@@ -235,11 +244,18 @@ pub fn config_path() -> PathBuf {
 }
 
 pub fn list_path() -> PathBuf {
-    data_dir().join("list.json")
+    data_dir().join("list.json.gz")
 }
 
 pub fn cache_path() -> PathBuf {
-    data_dir().join("cache.json")
+    data_dir().join("cache.json.gz")
+}
+
+/// `xxx.json.gz` 对应的旧版未压缩文件 `xxx.json`（用于兼容旧数据）。
+pub fn legacy_of_gz(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    let legacy = name.strip_suffix(".gz")?;
+    Some(path.with_file_name(legacy))
 }
 
 pub fn log_dir() -> PathBuf {
@@ -256,10 +272,22 @@ pub fn lyrics_cache_dir() -> PathBuf {
 pub fn migrate_legacy_layout() {
     let exe = exe_dir();
     let data = ensure_data_dir();
-    for name in ["config.json", "config.json.bak", "cache.json"] {
+    for name in ["config.json", "config.json.bak"] {
         let old = exe.join(name);
         let new = data.join(name);
         if old.is_file() && !new.exists() {
+            if fs::rename(&old, &new).is_err() {
+                if fs::copy(&old, &new).is_ok() {
+                    let _ = fs::remove_file(&old);
+                }
+            }
+        }
+    }
+    // 旧版未压缩的列表/缓存：仅当 `data/` 下旧名与新 `.gz` 都不存在时搬入（搬入后首次保存会转成 gz）。
+    for (old_name, gz_name) in [("cache.json", "cache.json.gz"), ("list.json", "list.json.gz")] {
+        let old = exe.join(old_name);
+        let new = data.join(old_name);
+        if old.is_file() && !new.exists() && !data.join(gz_name).exists() {
             if fs::rename(&old, &new).is_err() {
                 if fs::copy(&old, &new).is_ok() {
                     let _ = fs::remove_file(&old);
@@ -343,19 +371,74 @@ pub fn prune_audio_cache(dir: &Path, max_bytes: u64) {
     }
 }
 
-/// 读取播放数据 `data/list.json`，返回 (数据, 文件是否已存在且可解析)。
+/// 读取 JSON 数据文件：按文件头自动识别 gzip（`1f 8b`）与旧版未压缩 JSON。
+/// gzip 损坏 / 校验失败 / 非 UTF-8 时返回 None。
+pub fn read_json_text(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+        let mut text = String::new();
+        GzDecoder::new(&bytes[..]).read_to_string(&mut text).ok()?;
+        Some(text)
+    } else {
+        String::from_utf8(bytes).ok()
+    }
+}
+
+/// 以 gzip（L3）先写临时文件再 rename 替换，避免写到一半崩溃把文件写坏；
+/// gzip 流自带 CRC32 校验，读回时可发现内容损坏。
+pub fn write_json_gz_atomic(path: &Path, text: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let result = (|| -> Result<(), String> {
+        let file = fs::File::create(&tmp)
+            .map_err(|e| format!("写入 {} 失败：{e}", tmp.display()))?;
+        let mut enc = GzEncoder::new(file, Compression::new(3));
+        enc.write_all(text.as_bytes())
+            .map_err(|e| format!("压缩 {} 失败：{e}", tmp.display()))?;
+        enc.finish()
+            .map_err(|e| format!("压缩 {} 失败：{e}", tmp.display()))?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("替换 {} 失败：{e}", path.display()));
+    }
+    Ok(())
+}
+
+/// 读取播放数据 `data/list.json.gz`（兼容旧版未压缩 `data/list.json`），返回 (数据, 文件是否已存在且可解析)。
 pub fn load_list() -> (PlaylistFile, bool) {
     let path = list_path();
-    let Ok(text) = fs::read_to_string(&path) else {
+    if let Some(text) = read_json_text(&path)
+        && let Ok(mut l) = serde_json::from_str::<PlaylistFile>(&text)
+    {
+        sanitize_list(&mut l);
+        return (l, true);
+    }
+    // 旧版未压缩 list.json：读入后转成 gz，旧文件改名为 list.json.bak 保留。
+    let Some(legacy) = legacy_of_gz(&path) else {
         return (PlaylistFile::default(), false);
     };
-    match serde_json::from_str::<PlaylistFile>(&text) {
-        Ok(mut l) => {
-            sanitize_list(&mut l);
-            (l, true)
-        }
-        Err(_) => (PlaylistFile::default(), false),
+    let Some(text) = read_json_text(&legacy) else {
+        return (PlaylistFile::default(), false);
+    };
+    let Ok(mut l) = serde_json::from_str::<PlaylistFile>(&text) else {
+        return (PlaylistFile::default(), false);
+    };
+    sanitize_list(&mut l);
+    if save_list(&l).is_ok() {
+        let bak = data_dir().join("list.json.bak");
+        let _ = fs::rename(&legacy, &bak);
     }
+    (l, true)
 }
 
 /// 清洗从磁盘读入的播放数据：剔除空条目、截断/去重歌单名、修正非法进度与失效的选中歌单。
@@ -384,28 +467,33 @@ fn sanitize_list(l: &mut PlaylistFile) {
     {
         l.active_playlist.clear();
     }
-}
-
-/// 先写临时文件再 rename 替换，避免写到一半崩溃把文件写坏。
-fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, text).map_err(|e| format!("写入 {} 失败：{e}", tmp.display()))?;
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("替换 {} 失败：{e}", path.display()));
+    // 外部导入路径：去空白、路径归一、去重（大小写不敏感），丢弃空项。
+    let mut imports: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for raw in std::mem::take(&mut l.imports) {
+        let norm = normalize_local_path(&raw);
+        if norm.is_empty() {
+            continue;
+        }
+        let key = norm.to_lowercase();
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        imports.push(norm);
     }
-    Ok(())
+    l.imports = imports;
 }
 
 pub fn save_list(list: &PlaylistFile) -> Result<(), String> {
     ensure_data_dir();
     let path = list_path();
     let text = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
-    write_atomic(&path, &text)
+    write_json_gz_atomic(&path, &text)
 }
 
 /// 读取配置，返回 (配置, 文件是否已存在且可解析)。
-/// 旧版把 `play_mode`/`playlist` 存在 `config.json`，首次加载时迁移到 `data/list.json` 并从配置中删除。
+/// 旧版把 `play_mode`/`playlist` 存在 `config.json`，首次加载时迁移到 `data/list.json.gz` 并从配置中删除。
 pub fn load() -> (AppConfig, bool) {
     migrate_legacy_layout();
     let path = config_path();
@@ -414,6 +502,7 @@ pub fn load() -> (AppConfig, bool) {
     };
     let mut migrated_list = false;
     if !list_path().exists()
+        && !legacy_of_gz(&list_path()).is_some_and(|p| p.exists())
         && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
         && (value.get("playlist").is_some() || value.get("play_mode").is_some())
     {
@@ -430,7 +519,7 @@ pub fn load() -> (AppConfig, bool) {
         }
         match save_list(&list) {
             Ok(()) => migrated_list = true,
-            Err(e) => crate::log::error(format!("迁移播放列表到 list.json 失败：{e}")),
+            Err(e) => crate::log::error(format!("迁移播放列表到 list.json.gz 失败：{e}")),
         }
     }
     match serde_json::from_str::<AppConfig>(&text) {
@@ -494,7 +583,7 @@ pub fn load() -> (AppConfig, bool) {
                 .filter(|r| !r.is_empty())
                 .collect();
             if migrated_list {
-                // 旧字段已迁入 list.json：重写 config.json 去掉它们，保持单一数据源。
+                // 旧字段已迁入 list.json.gz：重写 config.json 去掉它们，保持单一数据源。
                 if let Err(e) = save(&cfg) {
                     crate::log::error(format!("迁移后重写 config.json 失败：{e}"));
                 }
@@ -594,5 +683,64 @@ mod tests {
         let back: PlaylistFile = serde_json::from_str(&text).unwrap();
         assert_eq!(back.playlists, f.playlists);
         assert_eq!(back.active_playlist, "通勤");
+    }
+
+    #[test]
+    fn imports_sanitize_normalizes_and_dedupes() {
+        use super::{PlaylistFile, sanitize_list};
+        // 旧版 list.json 没有 imports 字段：默认空列表
+        let old = r#"{"playlist":[],"current":null,"play_mode":"list_loop","position":0}"#;
+        let f: PlaylistFile = serde_json::from_str(old).unwrap();
+        assert!(f.imports.is_empty());
+
+        let mut f = PlaylistFile::default();
+        f.imports = vec![
+            "  D:/Music/a.flac ".into(),
+            "d:\\music\\A.FLAC".into(),
+            "  ".into(),
+            "C:\\b.mp3".into(),
+        ];
+        sanitize_list(&mut f);
+        assert_eq!(f.imports, vec!["D:\\Music\\a.flac".to_string(), "C:\\b.mp3".to_string()]);
+    }
+
+    #[test]
+    fn gz_json_roundtrip_and_legacy_fallback() {
+        use super::{read_json_text, write_json_gz_atomic};
+        let dir = std::env::temp_dir().join(format!("dm_gz_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 与真实 list.json 同构的重复路径数据，保证 gzip 显著变小。
+        let mut text = String::from("{\"playlist\":[");
+        for i in 0..60 {
+            if i > 0 {
+                text.push(',');
+            }
+            text.push_str(&format!(
+                "{{\"source\":\"local:M:\\\\音乐库\\\\华语\",\"path\":\"M:\\\\音乐库\\\\华语\\\\歌手{i}\\\\歌曲{i}.flac\"}}"
+            ));
+        }
+        text.push_str("],\"position\":1.5}");
+
+        let gz = dir.join("list.json.gz");
+        write_json_gz_atomic(&gz, &text).unwrap();
+        let raw = std::fs::read(&gz).unwrap();
+        assert_eq!(&raw[..2], &[0x1f, 0x8b]);
+        assert!(raw.len() < text.len() / 2, "gzip 压缩应显著变小");
+        assert_eq!(read_json_text(&gz).unwrap(), text);
+
+        // 旧版未压缩 JSON：按文件头自动识别，照常读出。
+        let legacy = dir.join("list.json");
+        std::fs::write(&legacy, &text).unwrap();
+        assert_eq!(read_json_text(&legacy).unwrap(), text);
+        assert_eq!(super::legacy_of_gz(&gz).unwrap(), legacy);
+
+        // 损坏的 gz 返回 None（不 panic，由调用方回退到旧文件/默认值）。
+        let bad = dir.join("bad.json.gz");
+        std::fs::write(&bad, b"\x1f\x8bnot really gzip").unwrap();
+        assert!(read_json_text(&bad).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

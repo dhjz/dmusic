@@ -318,7 +318,7 @@ fn dice(a: &str, b: &str) -> f64 {
 /// - WebDAV 曲目：保存到 `data/lyrics/<id>.lrc`（下次扫描 WebDAV 时自动读取）。
 pub fn save_lyrics_file(track: &Track, text: &str) -> Result<PathBuf, String> {
     match track.source {
-        SourceRef::Local(_) => {
+        SourceRef::Local(_) | SourceRef::External => {
             let audio = Path::new(&track.path);
             let lrc = audio.with_extension("lrc");
             fs::write(&lrc, text.as_bytes())

@@ -440,7 +440,13 @@ pub fn extract_zip(data: &[u8], dest_dir: &Path) -> Result<Vec<PathBuf>, String>
 
 /// 本地已存在的用户配置不应被更新包里的文件覆盖（配置位于 `data/` 目录下）。
 fn preserve_local_configs(staging_dir: &Path, target_dir: &Path) -> Result<Vec<&'static str>, String> {
-    const PRESERVED: &[&str] = &["data/config.json", "data/list.json", "data/cache.json"];
+    const PRESERVED: &[&str] = &[
+        "data/config.json",
+        "data/list.json.gz",
+        "data/cache.json.gz",
+        "data/list.json",
+        "data/cache.json",
+    ];
     let mut kept = Vec::new();
     for rel in PRESERVED {
         if !target_dir.join(rel).is_file() {
