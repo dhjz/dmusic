@@ -9,7 +9,7 @@ use crate::lyrics::Lyrics;
 use crate::player::{
     Player, ST_ENDED, ST_ERROR, ST_OPENING, ST_PAUSED, ST_PLAYING,
 };
-use crate::theme;
+use crate::theme::{self, Tokens};
 use crate::updater::{self, CheckResult, UpdateInfo, UpdateProgress};
 use crate::webdav;
 use crate::desklyrics::{
@@ -1955,17 +1955,17 @@ impl DMusic {
             .pr(10)
             .gap(12)
             .items_center()
-            .bg(t.surface)
-            .border_b(1, t.border)
+            .bg(t.background)
             .drag_window()
             .children(|ui| {
                 ui.container(Style::row().gap(8).items_center()).children(|ui| {
-                    ui.icon(IconName::Music).size(22).text_color(t.accent);
-                    ui.text("DMusic").text_size(19).font_semibold();
+                    ui.icon(IconName::Music).size(22).text_color(t.brand());
+                    ui.text("音界").text_size(19).font_semibold();
                 });
                 ui.container(Style::row().w_fill().max_w(430)).children(|ui| {
                     let resp = ui
                         .text_input(&mut self.query)
+                        .small()
                         .w_fill()
                         .icon(IconName::Search)
                         .clearable()
@@ -1974,6 +1974,7 @@ impl DMusic {
                     self.search_focused = resp.focused();
                 });
                 ui.select(&mut self.source_filter, &self.source_opts)
+                    .small()
                     .w(196)
                     .tooltip("数据源");
                 let count = self.active_visible().len();
@@ -2009,12 +2010,12 @@ impl DMusic {
                             .rounded(6.0)
                             .items_center()
                             .justify_center()
-                            .bg(t.accent.alpha(0.18))
-                            .border(1.0, t.accent.alpha(0.60)),
+                            .bg(t.accent_soft())
+                            .border(1.0, t.brand().alpha(0.60)),
                     )
-                    .hover(|s| s.bg(t.accent.alpha(0.30)))
+                    .hover(|s| s.bg(t.brand().alpha(0.30)))
                     .children_with_response(|ui| {
-                        ui.icon(IconName::Type).size(14).text_color(t.accent);
+                        ui.icon(IconName::Type).size(14).text_color(t.brand());
                     })
                 } else {
                     ui.container(
@@ -2051,12 +2052,12 @@ impl DMusic {
                             .rounded(6.0)
                             .items_center()
                             .justify_center()
-                            .bg(t.accent.alpha(0.18))
-                            .border(1.0, t.accent.alpha(0.60)),
+                            .bg(t.accent_soft())
+                            .border(1.0, t.brand().alpha(0.60)),
                     )
-                    .hover(|s| s.bg(t.accent.alpha(0.30)))
+                    .hover(|s| s.bg(t.brand().alpha(0.30)))
                     .children_with_response(|ui| {
-                        ui.icon(IconName::Lock).size(14).text_color(t.accent);
+                        ui.icon(IconName::Lock).size(14).text_color(t.brand());
                     })
                 } else {
                     ui.container(
@@ -2173,9 +2174,9 @@ impl DMusic {
                         .rounded(6.0)
                         .items_center()
                         .justify_center()
-                        .hover(|s| s.bg(Color::hex(0xe81123)))
+                        .hover(|s| s.bg(t.danger_soft()))
                         .children_with_response(|ui| {
-                            ui.icon(IconName::Close).size(14).text_color(t.muted_foreground);
+                            ui.icon(IconName::Close).size(14).text_color(t.danger_text());
                         });
                     if cls_resp.clicked() {
                         ui.request_close();
@@ -2188,24 +2189,17 @@ impl DMusic {
     // 左栏：曲库 / 搜索结果
 
     fn left_panel(&mut self, ui: &mut Ui<'_>) {
-        let t = ui.theme();
-        ui.row()
-            .w(450)
-            .h_fill()
-            .bg(t.surface)
-            .border_r(1, t.border)
-            .children(|ui| {
-                self.playlist_rail(ui);
-                self.song_list_pane(ui);
-            });
+        // 150（歌单栏）+ 10（间距）+ 300（歌曲列表），两块各自独立成悬浮卡片。
+        ui.row().w(460).h_fill().gap(10).children(|ui| {
+            self.playlist_rail(ui);
+            self.song_list_pane(ui);
+        });
     }
 
     /// 左栏歌单栏（宽 150）：固定「全部」+ 自定义歌单 + 内联新建输入。
     /// 单击只切换左侧歌曲列表，不影响播放队列；双击歌单才用整单替换右侧播放队列并播放。
     fn playlist_rail(&mut self, ui: &mut Ui<'_>) {
         let t = ui.theme();
-        let rail_bg = t.background.mix(t.surface, 0.45);
-        let rail_border = t.border;
         let mut select: Option<String> = None;
         let mut play: Option<String> = None;
         let mut del: Option<String> = None;
@@ -2217,8 +2211,10 @@ impl DMusic {
         ui.column()
             .w(150)
             .h_fill()
-            .bg(rail_bg)
-            .border_r(1, rail_border)
+            .rounded(12.0)
+            .bg(t.surface)
+            .shadow(14, 3, t.shadow)
+            .overflow_hidden()
             .children(|ui| {
                 ui.row()
                     .w_fill()
@@ -2295,16 +2291,16 @@ impl DMusic {
                                 .rounded(6.0)
                                 .items_center()
                                 .hover(|s| s.bg(t.background.mix(t.foreground, 0.07)));
-                            let row = if is_sel { row.bg(t.accent.alpha(0.18)) } else { row };
+                            let row = if is_sel { row.bg(t.accent_soft()) } else { row };
                             let (del_clicked, resp) = row.children_with_response(|ui| {
                                 ui.icon(IconName::List)
                                     .size(14)
-                                    .text_color(if is_sel { t.accent } else { t.muted_foreground });
+                                    .text_color(if is_sel { t.brand() } else { t.muted_foreground });
                                 ui.text(label.clone())
                                     .text_sm()
                                     .truncate()
                                     .w_fill()
-                                    .text_color(if is_sel { t.accent } else { t.foreground });
+                                    .text_color(if is_sel { t.accent_text() } else { t.foreground });
                                 // 删除按钮仅在鼠标悬停（上一帧）时显示，避免长期占用 150px 宽度。
                                 if is_hover && !key.is_empty() {
                                     ui.button("删除歌单")
@@ -2432,8 +2428,12 @@ impl DMusic {
             .is_some_and(|id| visible.iter().any(|&li| self.library[li].id == id));
 
         ui.column()
-            .fill()
+            .w(300)
             .h_fill()
+            .rounded(12.0)
+            .bg(t.surface)
+            .shadow(14, 3, t.shadow)
+            .overflow_hidden()
             .children(|ui| {
                 ui.row()
                     .w_fill()
@@ -2577,7 +2577,7 @@ impl DMusic {
                         };
                         let is_cur = current == Some(track_id);
                         let bg = if is_cur {
-                            t.background.mix(t.accent, 0.16)
+                            t.accent_soft()
                         } else if !light_flat && row % 2 == 1 {
                             stripe
                         } else {
@@ -2606,10 +2606,10 @@ impl DMusic {
                                         if is_cur {
                                             ui.icon(IconName::Music)
                                                 .size(14)
-                                                .text_color(t.accent);
+                                                .text_color(t.brand());
                                         } else {
                                             ui.text(num)
-                                                .text_size(11.5)
+                                                .text_size(12.0)
                                                 .text_color(t.muted_foreground);
                                         }
                                     });
@@ -2626,7 +2626,7 @@ impl DMusic {
                                                 ui.text(title)
                                                     .font_medium()
                                                     .text_color(if is_cur {
-                                                        t.accent
+                                                        t.accent_text()
                                                     } else {
                                                         t.foreground
                                                     })
@@ -2634,7 +2634,7 @@ impl DMusic {
                                                     .w_fill();
                                                 if !dur_txt.is_empty() {
                                                     ui.text(dur_txt)
-                                                        .text_size(11.5)
+                                                        .text_size(12.0)
                                                         .text_color(t.muted_foreground);
                                                 }
                                             });
@@ -2667,7 +2667,7 @@ impl DMusic {
                                                                 Style::row()
                                                                     .px(6)
                                                                     .py(2)
-                                                                    .rounded(4.0)
+                                                                    .rounded(6.0)
                                                                     .bg(t.background
                                                                         .mix(t.foreground, 0.07)),
                                                             )
@@ -2694,14 +2694,14 @@ impl DMusic {
                                                         Style::row()
                                                             .px(4)
                                                             .py(0)
-                                                            .rounded(3.0)
-                                                            .bg(t.accent.alpha(0.18)),
+                                                            .rounded(6.0)
+                                                            .bg(t.accent_soft()),
                                                     )
                                                     .children(|ui| {
                                                         ui.text("词")
-                                                            .text_size(9.5)
+                                                            .text_size(12.0)
                                                             .font_medium()
-                                                            .text_color(t.accent);
+                                                            .text_color(t.accent_text());
                                                     });
                                                 }
                                             });
@@ -2819,10 +2819,13 @@ impl DMusic {
         ui.column()
             .fill()
             .h_fill()
+            .rounded(12.0)
+            .bg_gradient(bg_grad)
+            .shadow(14, 3, t.shadow)
+            .overflow_hidden()
             .px(28)
             .py(18)
             .gap(8)
-            .bg_gradient(bg_grad)
             .children(|ui| {
                 // 歌词头：左「歌手 - 歌名」/ 右 字号加减 + 各开关（原「歌词」标题与字号数字已移除）
                 let mut open_full = false;
@@ -2891,7 +2894,7 @@ impl DMusic {
                     }
                     if icon_toggle(
                         ui,
-                        IconName::Sync,
+                        IconName::ChevronUpDown,
                         self.cfg.lyric_auto_scroll,
                         if self.cfg.lyric_auto_scroll {
                             "歌词自动滚动：已开启（跟随当前行，点击关闭）"
@@ -2992,7 +2995,7 @@ impl DMusic {
                                 };
                                 let active = cur == Some(i);
                                 let color = if active {
-                                    t.accent
+                                    t.accent_text()
                                 } else if synced {
                                     t.muted_foreground
                                 } else {
@@ -3117,10 +3120,10 @@ impl DMusic {
                             Style::row()
                                 .size(46, 46)
                                 .rounded(999.0)
-                                .bg(t.accent)
+                                .bg(t.accent_fill())
                                 .items_center()
                                 .justify_center()
-                                .shadow(14, 5, t.accent.alpha(0.35)),
+                                .shadow(14, 5, t.brand().alpha(0.35)),
                         )
                         .hover(|s| s.bg(t.accent_hover))
                         .children_with_response(|ui| {
@@ -3255,7 +3258,7 @@ impl DMusic {
                         };
                         ui.text(txt)
                             .text_sm()
-                            .text_color(t.accent)
+                            .text_color(t.accent_text())
                             .truncate()
                             .w_fill()
                             .text_align(Align::Center);
@@ -3383,7 +3386,7 @@ impl DMusic {
                         let track = &self.library[li];
                         let is_cur = current == Some(id);
                         let bg = if is_cur {
-                            t.background.mix(t.accent, 0.16)
+                            t.accent_soft()
                         } else if !light_flat && pos % 2 == 1 {
                             stripe
                         } else {
@@ -3408,7 +3411,7 @@ impl DMusic {
                             .hover(|s| s.bg(t.background.mix(t.foreground, 0.06)))
                             .children_with_response(|ui| {
                                 if is_cur {
-                                    ui.icon(IconName::Music).size(16).text_color(t.accent);
+                                    ui.icon(IconName::Music).size(16).text_color(t.brand());
                                 } else {
                                     ui.text(format!("{}", pos + 1)).muted().text_sm().w(18);
                                 }
@@ -3416,7 +3419,7 @@ impl DMusic {
                                     ui.text(title)
                                         .text_sm()
                                         .font_medium()
-                                        .text_color(if is_cur { t.accent } else { t.foreground })
+                                        .text_color(if is_cur { t.accent_text() } else { t.foreground })
                                         .truncate()
                                         .w_fill();
                                     if !sub.is_empty() {
@@ -3565,12 +3568,12 @@ impl DMusic {
                         Style::row()
                             .size(36, 36)
                             .rounded(10.0)
-                            .bg(t.background.mix(t.accent, 0.22))
+                            .bg(t.accent_soft())
                             .items_center()
                             .justify_center(),
                     )
                     .children(|ui| {
-                        ui.icon(IconName::Music).size(18).text_color(t.accent);
+                        ui.icon(IconName::Music).size(18).text_color(t.brand());
                     });
                     ui.column().min_w(0).gap(1).children(|ui| {
                         if let Some(tr) = &cur_track {
@@ -3599,7 +3602,7 @@ impl DMusic {
                     }
                     if icon_toggle(
                         ui,
-                        IconName::Sync,
+                        IconName::ChevronUpDown,
                         self.cfg.lyric_auto_scroll,
                         if self.cfg.lyric_auto_scroll {
                             "歌词自动滚动：已开启（跟随当前行，点击关闭）"
@@ -3713,7 +3716,7 @@ impl DMusic {
                             };
                             let active = cur_idx == Some(i);
                             let color = if active {
-                                t.accent
+                                t.accent_text()
                             } else if synced {
                                 t.muted_foreground.alpha(0.62)
                             } else {
@@ -3824,10 +3827,10 @@ impl DMusic {
                                 Style::row()
                                     .size(48, 48)
                                     .rounded(999.0)
-                                    .bg(t.accent)
+                                    .bg(t.accent_fill())
                                     .items_center()
                                     .justify_center()
-                                    .shadow(14, 5, t.accent.alpha(0.35)),
+                                    .shadow(14, 5, t.brand().alpha(0.35)),
                             )
                             .hover(|s| s.bg(t.accent_hover))
                             .children_with_response(|ui| {
@@ -3932,7 +3935,7 @@ impl DMusic {
                                 .items_center()
                                 .px(10)
                                 .py(6)
-                                .rounded(8.0)
+                                .rounded(10.0)
                                 .bg(card_bg)
                                 .children(|ui| {
                                     ui.icon(IconName::Folder)
@@ -3996,7 +3999,7 @@ impl DMusic {
                                 .w_fill()
                                 .gap(6)
                                 .p(10)
-                                .rounded(8.0)
+                                .rounded(10.0)
                                 .bg(card_bg),
                         )
                         .children(|ui| {
@@ -4260,7 +4263,7 @@ impl DMusic {
                 // 版本与更新
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
                     ui.text("版本与更新").font_semibold();
-                    ui.text(format!("DMusic v{}", updater::current_version()))
+                    ui.text(format!("音界 v{}", updater::current_version()))
                         .muted()
                         .text_sm();
                     ui.spacer();
@@ -4316,7 +4319,7 @@ impl DMusic {
                         .text_sm()
                         .truncate()
                         .w_fill()
-                        .text_color(if is_err { t.accent } else { t.muted_foreground });
+                        .text_color(if is_err { t.danger_text() } else { t.muted_foreground });
                     if has_update
                         && ui
                             .button("下载并更新")
@@ -4520,7 +4523,7 @@ impl DMusic {
                         .placeholder("专辑（可留空）")
                         .w_fill();
                     if let Some(err) = &self.edit_meta_error {
-                        ui.text(err.clone()).text_sm().text_color(t.accent);
+                        ui.text(err.clone()).text_sm().text_color(t.danger_text());
                     }
                 } else {
                     ui.text("歌曲已不在曲库中").muted();
@@ -4667,7 +4670,7 @@ impl DMusic {
                         (SourceRef::Local(_), Some(Err(e))) => {
                             ui.text(format!("读取本地文件技术参数失败：{e}"))
                                 .text_sm()
-                                .text_color(t.accent)
+                                .text_color(t.danger_text())
                                 .selectable()
                                 .w_fill();
                         }
@@ -4774,7 +4777,7 @@ impl DMusic {
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
                         ui.icon(IconName::MusicNote)
                             .size(16)
-                            .text_color(t.accent);
+                            .text_color(t.brand());
                         ui.text(head).font_medium().truncate().w_fill();
                         if tr.duration > 0.0 {
                             ui.text(fmt_time(tr.duration))
@@ -4826,7 +4829,7 @@ impl DMusic {
                         .truncate()
                         .w_fill()
                         .text_color(if status_err {
-                            t.accent
+                            t.danger_text()
                         } else {
                             t.muted_foreground
                         });
@@ -4863,7 +4866,7 @@ impl DMusic {
                             let c = &self.lyric_search_results[i];
                             let is_sel = selected == Some(i);
                             let bg = if is_sel {
-                                t.background.mix(t.accent, 0.16)
+                                t.accent_soft()
                             } else {
                                 card_bg
                             };
@@ -4882,7 +4885,7 @@ impl DMusic {
                                 .items_center()
                                 .px(10)
                                 .py(8)
-                                .rounded(8.0)
+                                .rounded(10.0)
                                 .bg(bg)
                                 .hover(|s| s.bg(t.background.mix(t.foreground, 0.07)))
                                 .children_with_response(|ui| {
@@ -4890,7 +4893,7 @@ impl DMusic {
                                         ui.row().w_fill().gap(6).items_center().children(|ui| {
                                             ui.text(title).font_medium().truncate().w_fill();
                                             if rec {
-                                                tag(ui, "推荐", t.accent);
+                                                tag(ui, "推荐", t.accent_text());
                                             }
                                             if synced {
                                                 tag(ui, "同步", theme::sync_tag_color(self.cfg.theme));
@@ -4923,7 +4926,7 @@ impl DMusic {
                                                     format!("差 {d:.1}s")
                                                 };
                                                 ui.text(txt).text_sm().text_color(if same {
-                                                    t.accent
+                                                    t.accent_text()
                                                 } else {
                                                     t.muted_foreground
                                                 });
@@ -4933,7 +4936,7 @@ impl DMusic {
                                     if is_sel {
                                         ui.icon(IconName::Check)
                                             .size(16)
-                                            .text_color(t.accent);
+                                            .text_color(t.brand());
                                     }
                                 });
                             if row_resp.clicked() {
@@ -5024,12 +5027,12 @@ fn icon_toggle(ui: &mut Ui<'_>, icon: IconName, active: bool, tip: &str) -> bool
                 .rounded(6.0)
                 .items_center()
                 .justify_center()
-                .bg(t.accent.alpha(0.18))
-                .border(1.0, t.accent.alpha(0.60)),
+                .bg(t.accent_soft())
+                .border(1.0, t.brand().alpha(0.60)),
         )
-        .hover(|s| s.bg(t.accent.alpha(0.30)))
+        .hover(|s| s.bg(t.brand().alpha(0.30)))
         .children_with_response(|ui| {
-            ui.icon(icon).size(14).text_color(t.accent);
+            ui.icon(icon).size(14).text_color(t.brand());
         })
     } else {
         ui.container(
@@ -5110,12 +5113,12 @@ fn tag(ui: &mut Ui<'_>, text: &str, color: Color) {
         Style::row()
             .px(5)
             .py(1)
-            .rounded(4.0)
+            .rounded(6.0)
             .bg(color.alpha(0.18)),
     )
     .children(|ui| {
         ui.text(text)
-            .text_size(10.5)
+            .text_size(12.0)
             .font_medium()
             .text_color(color);
     });
@@ -5310,7 +5313,8 @@ impl App for DMusic {
             let bg = t.background;
             ui.column().fill().bg(bg).children(|ui| {
                 self.top_bar(ui);
-                ui.row().w_fill().h_fill().children(|ui| {
+                // 主区：歌单栏 / 歌曲列表 / 歌词面板三块悬浮卡片铺在画布上，用留白 + 投影分层。
+                ui.row().w_fill().h_fill().px(12).pb(12).gap(10).children(|ui| {
                     self.left_panel(ui);
                     self.center_panel(ui, h);
                 });
@@ -5329,14 +5333,29 @@ impl App for DMusic {
         }
 
         // 远程会话改分辨率 / DPI 变更可能让系统重新画上原生标题栏，节流检测并修复。
+        // 外框圆角 / 去系统边线：Win11 走 DWM，Win10 走窗口区域，满屏或最大化时清掉区域。
+        #[cfg(windows)]
+        {
+            use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(h) = ui.window_handle() {
+                if let RawWindowHandle::Win32(w) = h.as_raw() {
+                    let hwnd = w.hwnd.get() as isize;
+                    // 始终清掉系统标题栏样式位：留着它 Win10 会在右上角画原生三键叠在自绘按钮上。
+                    // Win10 还会连缩放边框样式一起去掉（带它 DWM 必描一条深色边线），缩放热区改由自绘命中区接管。
+                    let covered = self.lyric_full || ui.window_maximized();
+                    win::ensure_borderless_frame(hwnd, covered);
+                    win::apply_window_rounding(hwnd, covered);
+                }
+            }
+        }
         if !self.lyric_full && !ui.window_maximized() {
-            #[cfg(windows)]
-            {
-                use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-                if let Ok(h) = ui.window_handle() {
-                    if let RawWindowHandle::Win32(w) = h.as_raw() {
-                        win::ensure_borderless_frame(w.hwnd.get() as isize);
-                    }
+            // 记住窗口大小：仅在普通窗口化状态更新内存值（不逐帧写盘），
+            // 退出或隐藏到托盘时由 `cfg_save_now()` 统一落盘。
+            let (ww, wh) = ui.window_size();
+            if ww >= config::WIN_W_MIN && wh >= config::WIN_H_MIN {
+                if (self.cfg.win_w - ww).abs() > 0.5 || (self.cfg.win_h - wh).abs() > 0.5 {
+                    self.cfg.win_w = ww;
+                    self.cfg.win_h = wh;
                 }
             }
         }

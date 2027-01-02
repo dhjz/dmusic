@@ -42,6 +42,7 @@ mod imp {
     };
     use windows_sys::Win32::Graphics::Gdi::{
         ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        ScreenToClient,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Com::{
@@ -52,24 +53,30 @@ mod imp {
         WaitForSingleObject,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        EnableWindow, RegisterHotKey, UnregisterHotKey,
+        EnableWindow, RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey,
     };
     use windows_sys::Win32::UI::Shell::{
-        NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
-        QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState, Shell_NotifyIconW,
+        DefSubclassProc, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+        QUNS_RUNNING_D3D_FULL_SCREEN, RemoveWindowSubclass, SHQueryUserNotificationState,
+        SetWindowSubclass, Shell_NotifyIconW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT,
         DestroyWindow, DispatchMessageW, GWL_STYLE, GetClassNameW, GetClientRect,
         GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowRect,
-        GetWindowThreadProcessId, GWL_EXSTYLE, HWND_TOPMOST, IMAGE_ICON, IsIconic, IsWindow,
-        IsWindowVisible, IsZoomed, LoadImageW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-        PostMessageW, RegisterClassW, RegisterWindowMessageW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow,
-        SetTimer, SetWindowLongW, SetWindowPos, SMTO_ABORTIFHUNG, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-        WM_APP, TrackPopupMenu, TranslateMessage, WM_HOTKEY, WM_LBUTTONUP, WM_QUIT,
-        WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW, WS_CAPTION, WS_EX_APPWINDOW,
+        GetWindowThreadProcessId, GWL_EXSTYLE, HWND_TOPMOST, IDC_SIZENESW, IDC_SIZENWSE,
+        IDC_SIZENS, IDC_SIZEWE, IMAGE_ICON, IsIconic, IsWindow,
+        IsWindowVisible, IsZoomed, LoadCursorW, LoadImageW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
+        MF_STRING, MINMAXINFO, PostMessageW, RegisterClassW, RegisterWindowMessageW,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW,
+        SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongW, SetWindowPos,
+        SMTO_ABORTIFHUNG, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+        WM_APP, TrackPopupMenu, TranslateMessage, WM_CAPTURECHANGED, WM_EXITSIZEMOVE,
+        WM_GETMINMAXINFO, WM_HOTKEY, WM_LBUTTONUP,
+        WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_QUIT,
+        WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WM_USER, WNDCLASSW, WS_CAPTION, WS_EX_APPWINDOW,
         WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
+        HTTOP, HTTOPLEFT, HTTOPRIGHT,
     };
 
     const MUTEX_NAME: &str = "Local\\DMusic.CPUI.SingleInstance\0";
@@ -531,7 +538,7 @@ mod imp {
         nid.uFlags = NIF_MESSAGE | NIF_TIP | if !icon.is_null() { NIF_ICON } else { 0 };
         nid.uCallbackMessage = WM_TRAY;
         nid.hIcon = icon;
-        let tip: Vec<u16> = format!("DMusic v{} · 音乐播放器", env!("CARGO_PKG_VERSION"))
+        let tip: Vec<u16> = format!("音界 v{} · 音乐播放器", env!("CARGO_PKG_VERSION"))
             .encode_utf16()
             .collect();
         let n = tip.len().min(nid.szTip.len() - 1);
@@ -697,7 +704,7 @@ mod imp {
         unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null()) };
         append(
             0,
-            &format!("DMusic v{}", env!("CARGO_PKG_VERSION")),
+            &format!("音界 v{}", env!("CARGO_PKG_VERSION")),
             MF_STRING | MF_GRAYED,
         );
         append(6, "退出", MF_STRING);
@@ -742,66 +749,382 @@ mod imp {
     // 导致 winit event_handler 不归还、全局热键/托盘/唤醒事件全部滞留不派发。
     // 主窗口句柄由 ui.window_handle() 直接传入。
 
-    /// 客户区相对窗口左上角的偏移。无边框（cpui 的 NCCALCSIZE 子类生效）时为
-    /// `(0, border)`——顶部 0、左右/底部有隐藏的缩放边框；一旦顶部偏移大于 0，
-    /// 说明系统把原生标题栏画出来了。
-    fn frame_insets(hwnd: HWND) -> Option<(i32, i32)> {
-        unsafe {
-            let mut wr: RECT = std::mem::zeroed();
-            if GetWindowRect(hwnd, &mut wr) == 0 {
-                return None;
-            }
-            let mut cr: RECT = std::mem::zeroed();
-            if GetClientRect(hwnd, &mut cr) == 0 {
-                return None;
-            }
-            if cr.right <= cr.left && cr.bottom <= cr.top {
-                return None;
-            }
-            let mut pt = POINT { x: cr.left, y: cr.top };
-            ClientToScreen(hwnd, &mut pt);
-            Some((pt.y - wr.top, pt.x - wr.left))
-        }
+    /// 无边框窗口的边缘缩放命中区（子类 id）。
+    const HITTEST_SUBCLASS_ID: usize = 0x444D_4854;
+
+    /// 手动缩放拖拽的状态（仅界面线程使用；加锁只为满足 `static` 要求）。
+    struct EdgeDrag {
+        hwnd: isize,
+        hit: u32,
+        start_x: i32,
+        start_y: i32,
+        rect: RECT,
+        min_w: i32,
+        min_h: i32,
     }
 
-    /// 检测主窗口是否被系统重新套上了原生标题栏（远程桌面改分辨率 / DPI 变更后偶发），
-    /// 必要时强制重算非客户区恢复无边框。返回是否做了修复。
-    /// 仅应在普通窗口化状态下调用（最大化 / 满屏由 cpui 自行处理顶部内缩，勿动）。
-    pub fn ensure_borderless_frame(hwnd_raw: isize) -> bool {
+    static EDGE_DRAG: std::sync::Mutex<Option<EdgeDrag>> = std::sync::Mutex::new(None);
+
+    /// 无边框窗口的边缘缩放命中与拖拽子类。
+    ///
+    /// Win10 去掉 `WS_THICKFRAME` 后系统不再提供缩放热区，也不再响应
+    /// `WM_NCLBUTTONDOWN → HTLEFT…` 的原生缩放循环（DefWindowProc 需要该样式位），
+    /// 所以这里：
+    /// 1. `WM_NCHITTEST`：在客户区外沿（边厚 6、角落沿边 14 逻辑像素）返回缩放命中码；
+    ///    光标由 `WM_SETCURSOR` 按命中码直接设系统缩放光标（winit 只认 HTCLIENT）。
+    /// 2. `WM_NCLBUTTONDOWN`：命中缩放码时自己进入拖拽，记录起点与初始窗口矩形；
+    /// 3. `WM_MOUSEMOVE`：按光标位移用 `SetWindowPos` 改窗口矩形，并夹住最小尺寸；
+    /// 4. `WM_LBUTTONUP` / `WM_CAPTURECHANGED`：结束拖拽并释放捕获。
+    /// 结束时补发 `WM_EXITSIZEMOVE`，让 winit 清掉 `dragging` 标记（顶边走的是 winit 的拖拽入口）。
+    unsafe extern "system" fn resize_hittest_subclass(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        if msg == WM_NCLBUTTONDOWN {
+            let hit = wparam as u32;
+            let resizable = matches!(
+                hit,
+                HTLEFT | HTRIGHT | HTTOP | HTBOTTOM | HTTOPLEFT | HTTOPRIGHT | HTBOTTOMLEFT
+                    | HTBOTTOMRIGHT
+            );
+            // 有 WS_THICKFRAME（Win11）时交给系统原生缩放循环：它自带 WM_ENTERSIZEMOVE、
+            // 逐次同步重绘与 DWM 帧同步，拖动时不会露出未重绘的横条；只有 Win10 去掉
+            // WS_THICKFRAME 后的纯无边框窗口才走下面的手动缩放。
+            let native_frame =
+                unsafe { (GetWindowLongW(hwnd, GWL_STYLE) as u32) & WS_THICKFRAME != 0 };
+            if resizable
+                && !native_frame
+                && unsafe { IsZoomed(hwnd) == 0 && IsIconic(hwnd) == 0 }
+            {
+                let mut pt = POINT { x: 0, y: 0 };
+                let mut wr: RECT = unsafe { std::mem::zeroed() };
+                if unsafe { GetCursorPos(&mut pt) != 0 && GetWindowRect(hwnd, &mut wr) != 0 } {
+                    let mut mmi: MINMAXINFO = unsafe { std::mem::zeroed() };
+                    unsafe {
+                        SendMessageW(hwnd, WM_GETMINMAXINFO, 0, &mut mmi as *mut _ as LPARAM);
+                    }
+                    *EDGE_DRAG.lock().unwrap_or_else(|e| e.into_inner()) = Some(EdgeDrag {
+                        hwnd: hwnd as isize,
+                        hit,
+                        start_x: pt.x,
+                        start_y: pt.y,
+                        rect: wr,
+                        min_w: mmi.ptMinTrackSize.x.max(160),
+                        min_h: mmi.ptMinTrackSize.y.max(120),
+                    });
+                    unsafe { SetCapture(hwnd) };
+                    return 0;
+                }
+            }
+        }
+        if msg == WM_MOUSEMOVE {
+            let target = {
+                let guard = EDGE_DRAG.lock().unwrap_or_else(|e| e.into_inner());
+                match guard.as_ref() {
+                    Some(d) if d.hwnd == hwnd as isize => {
+                        let mut pt = POINT { x: 0, y: 0 };
+                        if unsafe { GetCursorPos(&mut pt) != 0 } {
+                            let dx = pt.x - d.start_x;
+                            let dy = pt.y - d.start_y;
+                            let (mut l, mut t, mut r, mut b) =
+                                (d.rect.left, d.rect.top, d.rect.right, d.rect.bottom);
+                            if matches!(d.hit, HTLEFT | HTTOPLEFT | HTBOTTOMLEFT) {
+                                l += dx;
+                            }
+                            if matches!(d.hit, HTRIGHT | HTTOPRIGHT | HTBOTTOMRIGHT) {
+                                r += dx;
+                            }
+                            if matches!(d.hit, HTTOP | HTTOPLEFT | HTTOPRIGHT) {
+                                t += dy;
+                            }
+                            if matches!(d.hit, HTBOTTOM | HTBOTTOMLEFT | HTBOTTOMRIGHT) {
+                                b += dy;
+                            }
+                            if r - l < d.min_w {
+                                if matches!(d.hit, HTLEFT | HTTOPLEFT | HTBOTTOMLEFT) {
+                                    l = r - d.min_w;
+                                } else {
+                                    r = l + d.min_w;
+                                }
+                            }
+                            if b - t < d.min_h {
+                                if matches!(d.hit, HTTOP | HTTOPLEFT | HTTOPRIGHT) {
+                                    t = b - d.min_h;
+                                } else {
+                                    b = t + d.min_h;
+                                }
+                            }
+                            Some((l, t, r - l, b - t))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            };
+            if let Some((l, t, w, h)) = target {
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        l,
+                        t,
+                        w,
+                        h,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                return 0;
+            }
+        }
+        if msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED {
+            let active = {
+                let mut guard = EDGE_DRAG.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.as_ref().is_some_and(|d| d.hwnd == hwnd as isize) {
+                    *guard = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if active {
+                unsafe {
+                    if msg == WM_LBUTTONUP {
+                        ReleaseCapture();
+                    }
+                    // 让 winit 退出它记录的拖拽状态（顶边经 drag_resize_window 进入）。
+                    PostMessageW(hwnd, WM_EXITSIZEMOVE, 0, 0);
+                }
+                return 0;
+            }
+        }
+        if msg == WM_SETCURSOR {
+            // 无边框窗口的缩放命中码落在客户区里，Windows 不会自动给这些区域设缩放光标；
+            // 而 winit 的 WM_SETCURSOR 只认 HTCLIENT，非 HTCLIENT 交给 DefWindowProc（结果是箭头）。
+            // 这里按命中码直接设系统缩放光标并吞掉消息，光标才会随边缘/角落切换。
+            let hit = (lparam as u32) & 0xFFFF;
+            let cursor = if hit == HTLEFT || hit == HTRIGHT {
+                Some(IDC_SIZEWE)
+            } else if hit == HTTOP || hit == HTBOTTOM {
+                Some(IDC_SIZENS)
+            } else if hit == HTTOPLEFT || hit == HTBOTTOMRIGHT {
+                Some(IDC_SIZENWSE)
+            } else if hit == HTTOPRIGHT || hit == HTBOTTOMLEFT {
+                Some(IDC_SIZENESW)
+            } else {
+                None
+            };
+            if let Some(id) = cursor {
+                unsafe {
+                    let hcur = LoadCursorW(std::ptr::null_mut(), id);
+                    if !hcur.is_null() {
+                        SetCursor(hcur);
+                    }
+                }
+                return 1;
+            }
+        }
+        if msg == WM_GETMINMAXINFO {
+            // 真正最大化时用显示器工作区（扣掉任务栏）而不是整块屏幕：
+            // 无边框窗口没有 WS_THICKFRAME，DefWindowProc 默认把最大化尺寸给成全屏，
+            // 会把任务栏整个盖住。Win11 分支保留 WS_THICKFRAME，交给系统默认行为。
+            let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+            let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+            if style & (WS_CAPTION | WS_THICKFRAME) == 0 {
+                unsafe {
+                    let mmi = &mut *(lparam as *mut MINMAXINFO);
+                    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    if !mon.is_null() {
+                        let mut info: MONITORINFO = std::mem::zeroed();
+                        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                        if GetMonitorInfoW(mon, &mut info) != 0 {
+                            let (work, screen) = (info.rcWork, info.rcMonitor);
+                            let (w, h) = (work.right - work.left, work.bottom - work.top);
+                            if w > 0 && h > 0 {
+                                mmi.ptMaxPosition.x = work.left - screen.left;
+                                mmi.ptMaxPosition.y = work.top - screen.top;
+                                mmi.ptMaxSize.x = w;
+                                mmi.ptMaxSize.y = h;
+                            }
+                        }
+                    }
+                }
+            }
+            return result;
+        }
+        if msg == WM_NCHITTEST {
+            let hit = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+            if hit == HTCLIENT as LRESULT
+                && unsafe { IsZoomed(hwnd) == 0 && IsIconic(hwnd) == 0 }
+            {
+                let mut pt = POINT {
+                    x: (lparam & 0xFFFF) as u16 as i16 as i32,
+                    y: ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32,
+                };
+                unsafe { ScreenToClient(hwnd, &mut pt) };
+                let mut cr: RECT = unsafe { std::mem::zeroed() };
+                if unsafe { GetClientRect(hwnd, &mut cr) } != 0 {
+                    let (w, h) = (cr.right - cr.left, cr.bottom - cr.top);
+                    let dpi = unsafe {
+                        use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+                        GetDpiForWindow(hwnd)
+                    }
+                    .max(96) as f32;
+                    let scale = dpi / 96.0;
+                    // 与 cpui 自己的边缘判定保持一致：边厚 6 逻辑像素，角落沿边延伸 14 逻辑像素。
+                    let edge = (6.0 * scale).round().max(2.0) as i32;
+                    let corner = (14.0 * scale).round().max(4.0) as i32;
+                    let inside = pt.x >= 0 && pt.x < w && pt.y >= 0 && pt.y < h;
+                    if inside && w > edge * 2 + 4 && h > edge * 2 + 4 {
+                        let left = pt.x < edge;
+                        let right = pt.x >= w - edge;
+                        let top = pt.y < edge;
+                        let bottom = pt.y >= h - edge;
+                        if left || right || top || bottom {
+                            let near_l = pt.x < corner;
+                            let near_r = pt.x >= w - corner;
+                            let near_t = pt.y < corner;
+                            let near_b = pt.y >= h - corner;
+                            if (top && near_l) || (left && near_t) {
+                                return HTTOPLEFT as LRESULT;
+                            }
+                            if (top && near_r) || (right && near_t) {
+                                return HTTOPRIGHT as LRESULT;
+                            }
+                            if (bottom && near_l) || (left && near_b) {
+                                return HTBOTTOMLEFT as LRESULT;
+                            }
+                            if (bottom && near_r) || (right && near_b) {
+                                return HTBOTTOMRIGHT as LRESULT;
+                            }
+                            if left {
+                                return HTLEFT as LRESULT;
+                            }
+                            if right {
+                                return HTRIGHT as LRESULT;
+                            }
+                            if top {
+                                return HTTOP as LRESULT;
+                            }
+                            return HTBOTTOM as LRESULT;
+                        }
+                    }
+                }
+            }
+            return hit;
+        }
+        if msg == WM_NCDESTROY {
+            unsafe {
+                RemoveWindowSubclass(hwnd, Some(resize_hittest_subclass), HITTEST_SUBCLASS_ID);
+            }
+        }
+        unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+    }
+
+    /// 给主窗口挂一次缩放命中子类（按 hwnd 记录，重复调用零开销）。
+    fn ensure_hittest_subclass(hwnd_raw: isize, hwnd: HWND) {
+        static INSTALLED: AtomicIsize = AtomicIsize::new(0);
+        if INSTALLED.load(Ordering::Relaxed) == hwnd_raw {
+            return;
+        }
+        unsafe {
+            SetWindowSubclass(hwnd, Some(resize_hittest_subclass), HITTEST_SUBCLASS_ID, 0);
+        }
+        INSTALLED.store(hwnd_raw, Ordering::Relaxed);
+    }
+
+    /// Win11（build 22000+）DWM 是否可用：圆角偏好设置成功即视为可用，并把边框色设为无。
+    /// 只探测一次；Win10 上 `DwmSetWindowAttribute` 对这两个属性返回 `E_INVALIDARG`。
+    fn win11_dwm(hwnd: HWND) -> bool {
+        static TRIED: AtomicBool = AtomicBool::new(false);
+        static OK: AtomicBool = AtomicBool::new(false);
+        if !TRIED.load(Ordering::Relaxed) {
+            unsafe {
+                if IsWindow(hwnd) == 0 {
+                    return false;
+                }
+                use windows_sys::Win32::Graphics::Dwm::{
+                    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE,
+                    DWMWCP_ROUND, DwmSetWindowAttribute,
+                };
+                let pref: u32 = DWMWCP_ROUND as u32;
+                let hr = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                    &pref as *const u32 as *const core::ffi::c_void,
+                    std::mem::size_of::<u32>() as u32,
+                );
+                if hr >= 0 {
+                    // 圆角生效后 DWM 会沿外沿画 1px 边框，显式关掉只留圆角与阴影。
+                    let none: u32 = DWMWA_COLOR_NONE;
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_BORDER_COLOR as u32,
+                        &none as *const u32 as *const core::ffi::c_void,
+                        std::mem::size_of::<u32>() as u32,
+                    );
+                }
+                OK.store(hr >= 0, Ordering::Relaxed);
+                TRIED.store(true, Ordering::Relaxed);
+            }
+        }
+        OK.load(Ordering::Relaxed)
+    }
+
+    /// 无边框主窗口守卫。
+    ///
+    /// - Win11：只清 `WS_CAPTION`、保留 `WS_THICKFRAME`，圆角与去边线交给 DWM（`win11_dwm`）；
+    /// - Win10：DWM 不支持去边线，带 `WS_THICKFRAME` 的窗口外沿必被 DWM 描一条深色线，
+    ///   所以连 `WS_THICKFRAME` 一起去掉，做成纯无边框窗口，外轮廓为直角；
+    ///   缩放热区由 `resize_hittest_subclass` 在客户区内沿补回。
+    ///
+    /// winit 在样式重算（最大化还原、全屏切换等）时会把 `WS_CAPTION` / `WS_THICKFRAME`
+    /// 写回来，所以每帧检查、变化即改；`SWP_FRAMECHANGED` 只在确实改动时发一次。
+    /// Win10 首次去掉 `WS_THICKFRAME` 时，窗口外侧还留着 cpui 启动时加上的 sizing frame，
+    /// 这里把窗口矩形收回到客户区，保持内容尺寸不变，避免每次启动窗口越变越大。
+    pub fn ensure_borderless_frame(hwnd_raw: isize, covered: bool) -> bool {
+        /// Win10 分支是否已去掉过一次边框；之后的样式回写（最大化/还原等）不再收缩窗口。
+        static LEGACY_LATCHED: AtomicIsize = AtomicIsize::new(0);
         if hwnd_raw == 0 {
             return false;
         }
-        static LAST_CHECK: std::sync::OnceLock<std::sync::Mutex<Instant>> =
-            std::sync::OnceLock::new();
-        let now = Instant::now();
-        let last = LAST_CHECK.get_or_init(|| std::sync::Mutex::new(now - Duration::from_secs(2)));
-        {
-            let mut guard = last.lock().unwrap_or_else(|e| e.into_inner());
-            if now.duration_since(*guard) < Duration::from_millis(500) {
-                return false;
-            }
-            *guard = now;
-        }
         let hwnd = hwnd_raw as HWND;
+        ensure_hittest_subclass(hwnd_raw, hwnd);
         unsafe {
             if IsWindow(hwnd) == 0 {
                 return false;
             }
-            if IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 {
-                return false;
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            let legacy = !win11_dwm(hwnd);
+            let first_legacy = legacy && LEGACY_LATCHED.load(Ordering::Relaxed) != hwnd_raw;
+            if legacy {
+                LEGACY_LATCHED.store(hwnd_raw, Ordering::Relaxed);
             }
-            let Some((top_off, _)) = frame_insets(hwnd) else {
-                return false;
+            let want_style = if legacy {
+                style & !(WS_CAPTION | WS_THICKFRAME)
+            } else {
+                (style | WS_THICKFRAME) & !WS_CAPTION
             };
-            if top_off <= 0 {
+            if want_style == style {
                 return false;
             }
-            // cpui 的 WM_NCCALCSIZE 子类仅在样式含 WS_THICKFRAME 时接管，先确保该位在。
-            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-            if style & WS_THICKFRAME == 0 {
-                SetWindowLongW(hwnd, GWL_STYLE, (style | WS_THICKFRAME) as i32);
-            }
-            // 让系统重新走一遍 WM_NCCALCSIZE，cpui 的子类会把客户区扩满整个窗口。
+            // 首次切到无边框：记下当前客户区在屏幕上的位置与大小，改完样式后把窗口收回去。
+            let preserve = if first_legacy && !covered && IsZoomed(hwnd) == 0 && IsIconic(hwnd) == 0 {
+                let mut cr: RECT = std::mem::zeroed();
+                let mut origin = POINT { x: 0, y: 0 };
+                if GetClientRect(hwnd, &mut cr) != 0 && ClientToScreen(hwnd, &mut origin) != 0 {
+                    Some((origin.x, origin.y, cr.right - cr.left, cr.bottom - cr.top))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            SetWindowLongW(hwnd, GWL_STYLE, want_style as i32);
             SetWindowPos(
                 hwnd,
                 std::ptr::null_mut(),
@@ -811,23 +1134,45 @@ mod imp {
                 0,
                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
-            if frame_insets(hwnd).map_or(false, |(top, _)| top <= 0) {
-                return true;
+            if let Some((x, y, w, h)) = preserve {
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    x,
+                    y,
+                    w,
+                    h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
             }
-            // 兜底：去掉 WS_CAPTION 再重算一次。
-            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-            SetWindowLongW(hwnd, GWL_STYLE, (style & !WS_CAPTION) as i32);
-            SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                0,
-                0,
-                0,
-                0,
-                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
             true
         }
+    }
+
+    /// 窗口外框处理：
+    /// - Win11：DWM 原生圆角 + 无边框色（属性已在 `win11_dwm` 里设好）；
+    /// - Win10：不用窗口区域，保持方角矩形；这里只需确保清掉可能残留的区域。
+    pub fn apply_window_rounding(hwnd_raw: isize, _covered: bool) -> bool {
+        static CLEARED: AtomicIsize = AtomicIsize::new(0);
+        if hwnd_raw == 0 {
+            return false;
+        }
+        let hwnd = hwnd_raw as HWND;
+        if win11_dwm(hwnd) {
+            return true;
+        }
+        if CLEARED.load(Ordering::Relaxed) == hwnd_raw {
+            return true;
+        }
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return false;
+            }
+            use windows_sys::Win32::Graphics::Gdi::SetWindowRgn;
+            SetWindowRgn(hwnd, std::ptr::null_mut(), 1);
+        }
+        CLEARED.store(hwnd_raw, Ordering::Relaxed);
+        true
     }
 
     /// 维护桌面歌词窗口的系统层属性（传入精确 HWND，直接校验，开销极小）：
@@ -1226,7 +1571,11 @@ mod imp {
 
     pub fn set_desktop_lyrics_locked(_locked: bool) {}
 
-    pub fn ensure_borderless_frame(_hwnd_raw: isize) -> bool {
+    pub fn ensure_borderless_frame(_hwnd_raw: isize, _covered: bool) -> bool {
+        false
+    }
+
+    pub fn apply_window_rounding(_hwnd_raw: isize, _covered: bool) -> bool {
         false
     }
 
@@ -1254,9 +1603,9 @@ mod imp {
 }
 
 pub use imp::{
-    TrayHandle, apply_global_hotkeys, cancel_desk_placement, claim_single_instance,
-    desk_fullscreen_hidden, ensure_borderless_frame, ensure_desk_placed, init_tray_and_wake,
-    maintain_desk_window, pick_folder_dialog, reset_desk_placement, reveal_in_explorer,
-    set_desk_click_through, set_desktop_lyrics_locked, set_desktop_lyrics_on,
+    TrayHandle, apply_global_hotkeys, apply_window_rounding, cancel_desk_placement,
+    claim_single_instance, desk_fullscreen_hidden, ensure_borderless_frame, ensure_desk_placed,
+    init_tray_and_wake, maintain_desk_window, pick_folder_dialog, reset_desk_placement,
+    reveal_in_explorer, set_desk_click_through, set_desktop_lyrics_locked, set_desktop_lyrics_on,
     take_folder_pick_result,
 };

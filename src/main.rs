@@ -21,9 +21,13 @@ fn main() -> Result<(), cpui::Error> {
     let (cfg, _) = dmusic::config::load();
     let theme = dmusic::theme::theme(cfg.theme);
 
-    let mut options = Options::new("DMusic")
-        .size(1280.0, 800.0)
-        .min_size(1180.0, 680.0)
+    let mut options = Options::new("音界")
+        // 记住上次窗口大小，每次启动居中显示。
+        .size(cfg.win_w, cfg.win_h)
+        .min_size(
+            dmusic::config::WIN_W_MIN,
+            dmusic::config::WIN_H_MIN,
+        )
         .centered()
         .decorations(false)
         .theme(theme)

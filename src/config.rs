@@ -98,6 +98,14 @@ pub struct PlaylistFile {
     pub active_playlist: String,
 }
 
+/// 主窗口默认尺寸与允许范围（逻辑像素）：记住上次大小，启动时居中。
+pub const WIN_W_DEFAULT: f32 = 1280.0;
+pub const WIN_H_DEFAULT: f32 = 800.0;
+pub const WIN_W_MIN: f32 = 980.0;
+pub const WIN_H_MIN: f32 = 680.0;
+pub const WIN_W_MAX: f32 = 3840.0;
+pub const WIN_H_MAX: f32 = 2160.0;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -106,6 +114,9 @@ pub struct AppConfig {
     pub volume: f32,
     /// 主窗口主题：深色（默认）或白色（网易云式浅灰白）。
     pub theme: ThemeMode,
+    /// 主窗口上次的宽高（逻辑像素），退出 / 隐藏到托盘时落盘，启动时按此尺寸居中打开。
+    pub win_w: f32,
+    pub win_h: f32,
     /// 预留：歌词在线补取（默认关闭，后续版本启用）。
     pub lyrics_online: bool,
     /// 关闭主窗口时最小化到托盘（音乐继续播放）。
@@ -168,6 +179,8 @@ impl Default for AppConfig {
             webdav: Vec::new(),
             volume: 0.8,
             theme: ThemeMode::Dark,
+            win_w: WIN_W_DEFAULT,
+            win_h: WIN_H_DEFAULT,
             lyrics_online: false,
             close_to_tray: true,
             update_mirror: "https://x.199311.xyz/".to_string(),
@@ -423,6 +436,14 @@ pub fn load() -> (AppConfig, bool) {
     match serde_json::from_str::<AppConfig>(&text) {
         Ok(mut cfg) => {
             cfg.volume = cfg.volume.clamp(0.0, 1.0);
+            if !cfg.win_w.is_finite() || cfg.win_w <= 0.0 {
+                cfg.win_w = WIN_W_DEFAULT;
+            }
+            if !cfg.win_h.is_finite() || cfg.win_h <= 0.0 {
+                cfg.win_h = WIN_H_DEFAULT;
+            }
+            cfg.win_w = cfg.win_w.clamp(WIN_W_MIN, WIN_W_MAX);
+            cfg.win_h = cfg.win_h.clamp(WIN_H_MIN, WIN_H_MAX);
             if !cfg.lyric_font_size.is_finite() {
                 cfg.lyric_font_size = 48.0;
             }
