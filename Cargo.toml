@@ -1,6 +1,6 @@
 [package]
 name = "dmusic"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 rust-version = "1.89"
 description = "DMusic · 本地 + WebDAV 音乐播放器，CPUI 纯 CPU 渲染桌面端"
