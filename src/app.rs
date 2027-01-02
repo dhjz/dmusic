@@ -1,4 +1,4 @@
-//! DMusic 主界面：顶栏 + 三栏（曲库 / 播放器 / 播放列表+歌词）+ 设置弹窗。
+//! DMusic 主界面：顶栏 + 歌单/曲库与中栏歌词控制区 + 右侧播放列表 sheet（按需弹出）+ 各弹窗。
 
 use crate::config::{self, AppConfig, PlayMode, WebdavConfig};
 use crate::hotkeys;
@@ -19,8 +19,7 @@ use crate::desklyrics::{
 };
 use crate::win::{self, TrayEvent, TrayHandle};
 use cpui::{
-    Align, App, AppControl, Bitmap, Color, ColorStop, Gradient, GradientShape, IconName,
-    Key, Rect, Style, Ui, Waker, Window,
+    Align, App, AppControl, Color, Gradient, IconName, Key, Side, Style, Ui, Waker, Window,
 };
 #[cfg(not(windows))]
 use cpui::FileDialog;
@@ -75,6 +74,10 @@ const DIALOG_PICK_ROOT: &str = "pick_root";
 const DIALOG_LYRIC_SEARCH: &str = "lyric_search";
 const DIALOG_EDIT_META: &str = "edit_meta";
 const DIALOG_DELETE_PLAYLIST: &str = "delete_playlist";
+/// 右侧弹出的播放列表 sheet（cpui 的 sheet 即从窗口边缘滑出的模态面板）。
+const DIALOG_PLAYLIST: &str = "playlist";
+/// 歌曲详情弹窗（完整参数）。
+const DIALOG_DETAILS: &str = "details";
 /// 歌单名称最大字符数（中文/字母/数字都按 1 个字符计）。
 const PLAYLIST_NAME_MAX: usize = 10;
 /// 内置固定歌单「全部」的显示名（同样作为 `list.json` 中 `active_playlist` 的空串语义）。
@@ -87,6 +90,8 @@ enum SongMenuAction {
     NewPlaylist { id: u64 },
     LyricSearch { id: u64 },
     OpenDir { id: u64 },
+    Details { id: u64 },
+    EditMeta { id: u64 },
 }
 
 /// 在线歌词搜索后台结果。
@@ -162,12 +167,11 @@ pub struct DMusic {
     lyrics_pending: Option<u64>,
     lyrics_tx: Sender<(u64, Option<String>)>,
     lyrics_rx: Receiver<(u64, Option<String>)>,
-    // ---- 封面 ----
-    cover: Option<Bitmap>,
-    covers: HashMap<u64, Option<Bitmap>>,
-    cover_pending: Option<u64>,
-    cover_tx: Sender<(u64, Option<Bitmap>)>,
-    cover_rx: Receiver<(u64, Option<Bitmap>)>,
+    // ---- 歌曲详情弹窗 ----
+    /// 当前查看详情的曲目 id（关闭后置空）。
+    details_track: Option<u64>,
+    /// 本地曲目打开详情时现场读取的 lofty 技术参数（仅本地曲目读取一次）。
+    details_tech: Option<Result<library::TechInfo, String>>,
     // ---- 远程曲目缓冲 ----
     dl_token: u64,
     dl: Option<DlState>,
@@ -272,7 +276,6 @@ impl DMusic {
         let (cfg, existed) = config::load();
         let (list, _list_existed) = config::load_list();
         let (scan_tx, scan_rx) = channel();
-        let (cover_tx, cover_rx) = channel();
         let (lyrics_tx, lyrics_rx) = channel();
         let (dl_tx, dl_rx) = channel();
         let (update_tx, update_rx) = channel();
@@ -337,8 +340,6 @@ impl DMusic {
             rng: seed(),
             scan_tx,
             scan_rx,
-            cover_tx,
-            cover_rx,
             lyrics_tx,
             lyrics_rx,
             dl_token: 0,
@@ -364,9 +365,8 @@ impl DMusic {
             lyric_idx: None,
             lyric_scroll_to: None,
             lyrics_pending: None,
-            cover: None,
-            covers: HashMap::new(),
-            cover_pending: None,
+            details_track: None,
+            details_tech: None,
             toasts: Vec::new(),
             cfg_dirty: false,
             last_cfg_save: Instant::now(),
@@ -557,7 +557,6 @@ impl DMusic {
             self.player.stop();
             self.lyrics = None;
             self.lyric_idx = None;
-            self.cover = None;
         }
         // 注意：这里绝不能无条件 persist——扫描完成时 `playlist` 是刚从 `list.playlist`
         // 解析出来的；若扫描结果为空（曲库暂时不可访问/尚未扫描），无条件 persist 会把
@@ -1362,7 +1361,39 @@ impl DMusic {
                     win::reveal_in_explorer(&t.path);
                 }
             }
+            SongMenuAction::Details { id } => {
+                self.open_details(id, ui);
+            }
+            SongMenuAction::EditMeta { id } => {
+                if let Some(tr) = self
+                    .lib_index
+                    .get(&id)
+                    .and_then(|&i| self.library.get(i))
+                    .cloned()
+                {
+                    self.open_edit_meta(&tr, ui);
+                }
+            }
         }
+    }
+
+    /// 打开歌曲「详情」弹窗：本地曲目当场用 lofty 读一次文件技术参数，WebDAV 仅展示曲库字段。
+    fn open_details(&mut self, id: u64, ui: &mut Ui<'_>) {
+        let Some(tr) = self
+            .lib_index
+            .get(&id)
+            .and_then(|&i| self.library.get(i))
+            .cloned()
+        else {
+            return;
+        };
+        self.details_track = Some(id);
+        self.details_tech = if matches!(tr.source, SourceRef::Local(_)) {
+            Some(library::read_tech_info(Path::new(&tr.path)))
+        } else {
+            None
+        };
+        ui.open_dialog(DIALOG_DETAILS);
     }
 
     fn start_track(&mut self, id: u64) {
@@ -1433,23 +1464,6 @@ impl DMusic {
                 });
             }
             LyricsSource::None => {}
-        }
-
-        // 封面
-        self.cover_pending = None;
-        if let Some(cached) = self.covers.get(&id).cloned() {
-            self.cover = cached;
-        } else if track.has_cover && matches!(track.source, SourceRef::Local(_)) {
-            self.cover = None;
-            self.cover_pending = Some(id);
-            let tx = self.cover_tx.clone();
-            let t = track.clone();
-            std::thread::spawn(move || {
-                let bmp = library::load_cover(&t);
-                let _ = tx.send((id, bmp));
-            });
-        } else {
-            self.cover = None;
         }
 
         if !autoplay {
@@ -1705,7 +1719,6 @@ impl DMusic {
             self.list.position = 0.0;
             self.lyrics = None;
             self.lyric_idx = None;
-            self.cover = None;
             self.sync_list_current();
         }
     }
@@ -1754,20 +1767,6 @@ impl DMusic {
                 }
                 _ => {}
             }
-        }
-
-        // 封面结果
-        while let Ok((id, bmp)) = self.cover_rx.try_recv() {
-            if self.covers.len() > 60 {
-                self.covers.clear();
-            }
-            if self.cover_pending == Some(id) {
-                self.cover_pending = None;
-                if self.current == Some(id) {
-                    self.cover = bmp.clone();
-                }
-            }
-            self.covers.insert(id, bmp);
         }
 
         // 远程歌词结果
@@ -1931,7 +1930,6 @@ impl DMusic {
         // 定时重绘
         let active = self.scanning
             || matches!(snap.state, ST_OPENING | ST_PLAYING)
-            || self.cover_pending.is_some()
             || self.lyrics_pending.is_some()
             || self.dl.is_some()
             || matches!(self.lyric_search_status, LyricSearchStatus::Searching)
@@ -2093,25 +2091,6 @@ impl DMusic {
                     if let Some(w) = &self.ui_waker {
                         w.wake();
                     }
-                }
-                // 右侧面板显隐：固定 PanelRight 图标，点击隐藏/显示右栏（播放列表 + 封面信息）。
-                let right_shown = self.cfg.show_right_panel;
-                if ui
-                    .button("显示或隐藏右侧面板")
-                    .icon(IconName::PanelRight)
-                    .icon_only()
-                    .ghost()
-                    .tooltip(if right_shown {
-                        "隐藏右侧面板"
-                    } else {
-                        "显示右侧面板"
-                    })
-                    .clicked()
-                {
-                    self.cfg.show_right_panel = !self.cfg.show_right_panel;
-                    self.cfg_dirty = true;
-                    // 淡出/切换后补一帧，让 800ms 防抖保存把状态落盘（空闲时也能存住）。
-                    ui.request_repaint_after(Duration::from_millis(900));
                 }
                 // 主题切换：深色时显示太阳（点击变白），白色时显示月亮（点击变深）
                 let light = self.cfg.theme.is_light();
@@ -2579,7 +2558,7 @@ impl DMusic {
                     let current = self.current;
                     let list_resp = ui.list(visible.len()).row_height(58).fill().show(|ui, row| {
                         let li = visible[row];
-                        let (track_id, title, sub, fmt, has_lyrics, is_local, dur_txt) = {
+                        let (track_id, title, sub, fmt, has_lyrics, is_local, dur_txt, size) = {
                             let track = &self.library[li];
                             (
                                 track.id,
@@ -2593,6 +2572,7 @@ impl DMusic {
                                 } else {
                                     String::new()
                                 },
+                                track.size,
                             )
                         };
                         let is_cur = current == Some(track_id);
@@ -2675,22 +2655,38 @@ impl DMusic {
                                                 // 品质徽标（FLAC / MP3 等）放在第二排，紧挨「词」徽标。
                                                 // 白色主题：灰底胶囊在白底上过重，改为纯淡灰文字（无底色 / 内边距）。
                                                 if !fmt.is_empty() {
-                                                    if light_flat {
-                                                        ui.text(fmt.clone()).text_sm().muted();
+                                                    // 原右栏「文件大小」胶囊挪到格式徽标的悬停提示里。
+                                                    let badge_resp = if light_flat {
+                                                        ui.text(fmt.clone())
+                                                            .text_sm()
+                                                            .muted()
+                                                            .response()
                                                     } else {
-                                                        ui.container(
-                                                            Style::row()
-                                                                .px(6)
-                                                                .py(2)
-                                                                .rounded(4.0)
-                                                                .bg(t.background
-                                                                    .mix(t.foreground, 0.07)),
-                                                        )
-                                                        .children(|ui| {
-                                                            ui.text(fmt.clone())
-                                                                .text_sm()
-                                                                .muted();
-                                                        });
+                                                        let (_, r) = ui
+                                                            .container(
+                                                                Style::row()
+                                                                    .px(6)
+                                                                    .py(2)
+                                                                    .rounded(4.0)
+                                                                    .bg(t.background
+                                                                        .mix(t.foreground, 0.07)),
+                                                            )
+                                                            .children_with_response(|ui| {
+                                                                ui.text(fmt.clone())
+                                                                    .text_sm()
+                                                                    .muted();
+                                                            });
+                                                        r
+                                                    };
+                                                    if size > 0 {
+                                                        ui.tooltip(
+                                                            &badge_resp,
+                                                            format!(
+                                                                "文件大小：{}（{} 字节）",
+                                                                fmt_bytes(size),
+                                                                fmt_thousands(size)
+                                                            ),
+                                                        );
                                                     }
                                                 }
                                                 if has_lyrics {
@@ -2717,7 +2713,7 @@ impl DMusic {
                                     .icon_only()
                                     .ghost()
                                     .small()
-                                    .tooltip("添加到歌单、搜索替换歌词、打开所在目录")
+                                    .tooltip("歌曲详情、添加到歌单、编辑歌曲信息、搜索替换歌词、打开所在目录")
                                     .response();
                                 let more_pressed = more_resp.clicked() || more_resp.pressed();
                                 ui.dropdown_menu(&more_resp)
@@ -2828,10 +2824,35 @@ impl DMusic {
             .gap(8)
             .bg_gradient(bg_grad)
             .children(|ui| {
-                // 歌词头
+                // 歌词头：左「歌手 - 歌名」/ 右 字号加减 + 各开关（原「歌词」标题与字号数字已移除）
                 let mut open_full = false;
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    ui.text("歌词").font_semibold();
+                    ui.row().w_fill().gap(6).items_center().children(|ui| {
+                        if let Some(tr) = &cur {
+                            // 歌手最多显示 15 个字（超出加省略号），把宽度留给歌名。
+                            let artist = tr.artist.trim();
+                            let artist_disp = if artist.chars().count() > 15 {
+                                format!("{}…", artist.chars().take(15).collect::<String>())
+                            } else {
+                                artist.to_string()
+                            };
+                            let name = if artist_disp.is_empty() {
+                                tr.title.clone()
+                            } else {
+                                format!("{artist_disp} - {}", tr.title)
+                            };
+                            ui.text(name).font_semibold().truncate();
+                        }
+                        if self.lyrics_pending.is_some() {
+                            ui.spinner();
+                            ui.text("正在加载歌词…").muted().text_sm();
+                        } else if let Some(l) = &self.lyrics
+                            && !l.synced
+                            && !l.lines.is_empty()
+                        {
+                            ui.text("未同步").muted().text_sm();
+                        }
+                    });
                     if ui
                         .button("缩小歌词字号")
                         .icon(IconName::Minus)
@@ -2843,9 +2864,6 @@ impl DMusic {
                     {
                         self.adjust_mid_lyric_font(-1.0);
                     }
-                    ui.text(format!("{:.0}", self.cfg.mid_lyric_font_size))
-                        .muted()
-                        .text_sm();
                     if ui
                         .button("放大歌词字号")
                         .icon(IconName::Plus)
@@ -2857,16 +2875,6 @@ impl DMusic {
                     {
                         self.adjust_mid_lyric_font(1.0);
                     }
-                    if self.lyrics_pending.is_some() {
-                        ui.spinner();
-                        ui.text("正在加载歌词…").muted().text_sm();
-                    } else if let Some(l) = &self.lyrics
-                        && !l.synced
-                        && !l.lines.is_empty()
-                    {
-                        ui.text("未同步").muted().text_sm();
-                    }
-                    ui.spacer();
                     if icon_toggle(
                         ui,
                         IconName::Mouse,
@@ -3053,7 +3061,7 @@ impl DMusic {
                     cur.as_ref().map(|t| t.duration).unwrap_or(0.0)
                 };
                 let has_track = self.current.is_some();
-                ui.container(Style::row().w_fill().max_w(580).gap(10).items_center()).children(|ui| {
+                ui.container(Style::row().w_fill().gap(10).items_center()).children(|ui| {
                     ui.text(fmt_time(self.slider_pos))
                         .text_sm()
                         .muted()
@@ -3077,10 +3085,12 @@ impl DMusic {
                         .tabular_nums(true);
                 });
 
-                // 控制区
+                // 控制区：左占位 / 中间控制组（保持居中）/ 最右侧播放列表按钮
                 let state = snap.state;
                 let is_playing = matches!(state, ST_PLAYING | ST_OPENING);
-                ui.row().gap(8).items_center().children(|ui| {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.container(Style::row().w_fill()).children(|_| {});
+                    ui.row().gap(8).items_center().children(|ui| {
                     let sel = ui
                         .select(&mut self.play_mode_idx, &MODE_OPTS)
                         .small()
@@ -3182,7 +3192,7 @@ impl DMusic {
                             .icon_only()
                             .ghost()
                             .small()
-                            .tooltip("添加到歌单、搜索替换歌词、打开所在目录")
+                            .tooltip("歌曲详情、添加到歌单、编辑歌曲信息、搜索替换歌词、打开所在目录")
                             .response();
                         let mut act: Option<SongMenuAction> = None;
                         ui.dropdown_menu(&more_resp)
@@ -3208,13 +3218,48 @@ impl DMusic {
                             .icon_only()
                             .ghost()
                             .small()
-                            .tooltip("添加到歌单、搜索替换歌词、打开所在目录")
+                            .tooltip("歌曲详情、添加到歌单、编辑歌曲信息、搜索替换歌词、打开所在目录")
                             .disabled(true);
                     }
-                    // 右侧面板隐藏时，右栏的品质与文件大小以纯文本补在操作栏最右侧，点号分隔。
-                    if !self.cfg.show_right_panel
-                        && let Some(track) = cur.as_ref()
+                    });
+                    // 最右侧：播放列表按钮，点击从窗口右侧弹出播放列表 sheet。
+                    ui.container(Style::row().w_fill().justify_end()).children(|ui| {
+                        if ui
+                            .button("播放列表")
+                            .icon(IconName::List)
+                            .icon_only()
+                            .ghost()
+                            .small()
+                            .tooltip("播放列表")
+                            .clicked()
+                        {
+                            ui.open_dialog(DIALOG_PLAYLIST);
+                        }
+                    });
+                });
+
+                if let Some(track) = &cur {
+                    // 底行固定显示：音质 · 大小 · 来源 · 文件名（缺项省略）；
+                    // 当前远程曲目正在缓冲时改为显示缓冲进度（强调色）。
+                    if let Some(dl) = &self.dl
+                        && Some(dl.id) == self.current
                     {
+                        let txt = match dl.total {
+                            Some(t) if t > 0 => format!(
+                                "正在缓冲 {:.0}% · {} / {}",
+                                dl.got as f64 * 100.0 / t as f64,
+                                fmt_bytes(dl.got),
+                                fmt_bytes(t)
+                            ),
+                            _ => format!("正在缓冲 {}", fmt_bytes(dl.got)),
+                        };
+                        ui.text(txt)
+                            .text_sm()
+                            .text_color(t.accent)
+                            .truncate()
+                            .w_fill()
+                            .text_align(Align::Center);
+                    } else {
                         let mut parts: Vec<String> = Vec::new();
                         if !track.quality.is_empty() {
                             parts.push(track.quality.clone());
@@ -3222,19 +3267,19 @@ impl DMusic {
                         if track.size > 0 {
                             parts.push(fmt_bytes(track.size));
                         }
-                        if !parts.is_empty() {
-                            ui.text(parts.join(" · ")).text_sm().muted();
+                        if !src_label.is_empty() {
+                            parts.push(src_label.clone());
                         }
+                        if !track.file_name.is_empty() {
+                            parts.push(track.file_name.clone());
+                        }
+                        ui.text(parts.join(" · "))
+                            .text_sm()
+                            .muted()
+                            .truncate()
+                            .w_fill()
+                            .text_align(Align::Center);
                     }
-                });
-
-                if let Some(track) = &cur {
-                    ui.text(format!("{src_label} · {}", track.file_name))
-                        .text_sm()
-                        .muted()
-                        .truncate()
-                        .w_fill()
-                        .text_align(Align::Center);
                 }
             });
         if trigger_lyric_search {
@@ -3243,90 +3288,79 @@ impl DMusic {
     }
 
     // -----------------------------------------------------------------------
-    // 右栏：播放列表 + 歌词
+    // 播放列表 sheet（从窗口右侧滑出，模态；原右栏的队列整体搬到这里）
 
-    fn right_panel(&mut self, ui: &mut Ui<'_>, h: f32) {
+    fn playlist_sheet(&mut self, ui: &mut Ui<'_>) {
         let t = ui.theme();
         let stripe = t.background.mix(t.foreground, 0.03);
-        // 与左栏一致：白色主题不用隔行底色，统一白底、不加分隔线。
         let light_flat = self.cfg.theme.is_light();
-        let pl_h = (h * 0.36).clamp(150.0, 320.0);
-        let cur: Option<Track> = self
+        let src_txt = match &self.queue_source {
+            Some(k) if k.is_empty() => format!(
+                "来自「{}」 · {} 首",
+                ALL_PLAYLIST_LABEL,
+                self.playlist.len()
+            ),
+            Some(k) => format!("来自歌单「{k}」 · {} 首", self.playlist.len()),
+            None => format!("{} 首", self.playlist.len()),
+        };
+        let can_locate = self
             .current
-            .and_then(|id| self.lib_index.get(&id))
-            .and_then(|&i| self.library.get(i))
-            .cloned();
-        let src_label = cur
-            .as_ref()
-            .map(|tr| self.track_source_label(tr))
-            .unwrap_or_default();
-
-        ui.column()
-            .w(270)
-            .h_fill()
-            .bg(t.surface)
-            .border_l(1, t.border)
+            .is_some_and(|id| self.playlist.contains(&id));
+        let mut clear_clicked = false;
+        let _ = ui
+            .sheet(DIALOG_PLAYLIST)
+            .title("播放列表")
+            .side(Side::Right)
+            .size(384.0)
             .children(|ui| {
-                // 播放列表头
-                let mut clear_clicked = false;
-                ui.row()
-                    .w_fill()
-                    .px(14)
-                    .pt(10)
-                    .pb(4)
-                    .gap(8)
-                    .items_center()
-                    .children(|ui| {
-                        ui.text("播放列表").font_semibold();
-                        ui.spacer();
-                        let can_locate = self
-                            .current
-                            .is_some_and(|id| self.playlist.contains(&id));
-                        if ui
-                            .button("定位正在播放")
-                            .icon(IconName::Locate)
-                            .icon_only()
-                            .ghost()
-                            .small()
-                            .disabled(!can_locate)
-                            .tooltip("定位正在播放的歌曲")
-                            .clicked()
-                        {
-                            self.pl_locate_pending = true;
-                            ui.request_repaint();
-                        }
-                        clear_clicked = ui
-                            .button("清空播放列表")
-                            .icon(IconName::Trash)
-                            .icon_only()
-                            .ghost()
-                            .small()
-                            .tooltip("清空播放列表")
-                            .disabled(self.playlist.is_empty())
-                            .clicked();
-                    });
-                if clear_clicked {
-                    self.clear_playlist();
-                }
-                // 队列来源（双击歌单 / 歌单内歌曲时记录）与首数
-                let src_txt = match &self.queue_source {
-                    Some(k) if k.is_empty() => format!(
-                        "来自「{}」 · {} 首",
-                        ALL_PLAYLIST_LABEL,
-                        self.playlist.len()
-                    ),
-                    Some(k) => format!("来自歌单「{k}」 · {} 首", self.playlist.len()),
-                    None => format!("{} 首", self.playlist.len()),
-                };
-                ui.container(Style::row().w_fill().px(14).pb(8)).children(|ui| {
-                    ui.text(src_txt).muted().text_sm().truncate().w_fill();
+                // 队列来源与首数 + 定位正在播放 / 清空播放列表 / 收起
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    ui.text(src_txt.clone())
+                        .muted()
+                        .text_sm()
+                        .truncate()
+                        .w_fill();
+                    if ui
+                        .button("定位正在播放")
+                        .icon(IconName::Locate)
+                        .icon_only()
+                        .ghost()
+                        .small()
+                        .disabled(!can_locate)
+                        .tooltip("定位正在播放的歌曲")
+                        .clicked()
+                    {
+                        self.pl_locate_pending = true;
+                        ui.request_repaint();
+                    }
+                    clear_clicked = ui
+                        .button("清空播放列表")
+                        .icon(IconName::Trash)
+                        .icon_only()
+                        .ghost()
+                        .small()
+                        .tooltip("清空播放列表")
+                        .disabled(self.playlist.is_empty())
+                        .clicked();
+                    if ui
+                        .button("收起播放列表")
+                        .icon(IconName::Close)
+                        .icon_only()
+                        .ghost()
+                        .small()
+                        .tooltip("收起播放列表（Esc）")
+                        .clicked()
+                    {
+                        ui.close_dialog(DIALOG_PLAYLIST);
+                    }
                 });
+                ui.separator();
 
                 if self.playlist.is_empty() {
                     ui.container(
                         Style::row()
                             .w_fill()
-                            .h(pl_h)
+                            .fill()
                             .items_center()
                             .justify_center(),
                     )
@@ -3341,7 +3375,7 @@ impl DMusic {
                     let mut pl_menu_act: Option<SongMenuAction> = None;
                     let current = self.current;
                     let pl_len = self.playlist.len();
-                    let pl_list_resp = ui.list(pl_len).row_height(50).h(pl_h).show(|ui, pos| {
+                    let pl_list_resp = ui.list(pl_len).row_height(50).fill().show(|ui, pos| {
                         let id = self.playlist[pos];
                         let Some(&li) = self.lib_index.get(&id) else {
                             return;
@@ -3396,7 +3430,7 @@ impl DMusic {
                                     .icon_only()
                                     .ghost()
                                     .small()
-                                    .tooltip("添加到歌单、从播放列表移除")
+                                    .tooltip("歌曲详情、添加到歌单、从播放列表移除")
                                     .response();
                                 let more_pressed =
                                     more_resp.clicked() || more_resp.pressed();
@@ -3478,225 +3512,10 @@ impl DMusic {
                     }
                 }
 
-                ui.separator();
-
-                // 封面与歌曲信息（原中栏内容移到右下角，即原歌词位置）
-                let theme_mode = self.cfg.theme;
-                let avail = (h - pl_h - 150.0).max(240.0);
-                let cover_px = (avail - 140.0).clamp(96.0, 170.0).floor();
-                ui.container(
-                    Style::column()
-                        .w_fill()
-                        .h_fill()
-                        .items_center()
-                        .justify_center()
-                        .gap(8)
-                        .px(14),
-                )
-                .children(|ui| {
-                    // 封面框
-                    let frame = Style::row()
-                        .size(cover_px + 16.0, cover_px + 16.0)
-                        .p(8.0)
-                        .rounded(20)
-                        .bg(t.background.mix(t.foreground, 0.05))
-                        .border(1, t.border)
-                        .shadow(24, 8, theme::cover_shadow(theme_mode));
-                    ui.container(frame)
-                        .items_center()
-                        .justify_center()
-                        .children(|ui| {
-                            let inner = Style::row().size(cover_px, cover_px).rounded(14);
-                            ui.container(inner).overflow_hidden().children(|ui| {
-                                if let Some(bmp) = &self.cover {
-                                    let (bw, bh) = bmp.size();
-                                    let (dw, dh) =
-                                        fit_size(bw as f32, bh as f32, cover_px, cover_px);
-                                    ui.image(bmp).size(dw, dh);
-                                } else {
-                                    ui.canvas(cover_px, cover_px).paint(|p| {
-                                        let (w, hh) = p.size();
-                                        let full = Rect::new(0.0, 0.0, w, hh);
-                                        let accent = p.theme().accent;
-                                        let (stop0, stop1, stop2) =
-                                            theme::cover_placeholder(theme_mode, accent);
-                                        p.fill_gradient(
-                                            full,
-                                            0.0,
-                                            GradientShape::Linear(140.0),
-                                            &[
-                                                ColorStop::new(stop0, 0.0),
-                                                ColorStop::new(stop1, 0.55),
-                                                ColorStop::new(stop2, 1.0),
-                                            ],
-                                        );
-                                        let s = w * 0.30;
-                                        p.icon(
-                                            IconName::Music,
-                                            Rect::new((w - s) / 2.0, (hh - s) / 2.0, s, s),
-                                            t.foreground.alpha(0.55),
-                                        );
-                                    });
-                                }
-                            });
-                        });
-
-                    // 曲目信息
-                    match &cur {
-                        Some(track) => {
-                            let local_file = match &track.source {
-                                SourceRef::Local(_) => Some(track.file_name.clone()),
-                                _ => None,
-                            };
-                            let title_resp = ui
-                                .text(&track.title)
-                                .text_size(18.0)
-                                .font_semibold()
-                                .truncate()
-                                .w_fill()
-                                .text_align(Align::Center)
-                                .response();
-                            if let Some(name) = &local_file {
-                                ui.tooltip(&title_resp, format!("源文件：{name}"));
-                            }
-                            let sub = track.subtitle();
-                            if !sub.is_empty() {
-                                let sub_resp = ui
-                                    .text(sub)
-                                    .text_sm()
-                                    .muted()
-                                    .truncate()
-                                    .w_fill()
-                                    .text_align(Align::Center)
-                                    .response();
-                                if let Some(name) = &local_file {
-                                    ui.tooltip(&sub_resp, format!("源文件：{name}"));
-                                }
-                            }
-                            // 品质与格式分两行居中显示，270 宽下不溢出；文件大小胶囊与品质同行。
-                            let has_quality = !track.quality.is_empty();
-                            let has_size = track.size > 0;
-                            ui.column().gap(6).items_center().children(|ui| {
-                                if has_quality || has_size {
-                                    ui.row().gap(6).items_center().children(|ui| {
-                                        if has_quality {
-                                            ui.container(
-                                                Style::row()
-                                                    .px(9)
-                                                    .py(3)
-                                                    .rounded(999.0)
-                                                    .bg(t.background.mix(t.accent, 0.2)),
-                                            )
-                                            .children(|ui| {
-                                                ui.text(&track.quality)
-                                                    .text_sm()
-                                                    .text_color(t.accent);
-                                            });
-                                        }
-                                        if has_size {
-                                            let size_resp = if light_flat {
-                                                // 白色主题：纯淡灰文字，不用灰底胶囊。
-                                                ui.text(fmt_bytes(track.size))
-                                                    .text_sm()
-                                                    .muted()
-                                                    .response()
-                                            } else {
-                                                let (_, r) = ui
-                                                    .container(
-                                                        Style::row()
-                                                            .px(9)
-                                                            .py(3)
-                                                            .rounded(999.0)
-                                                            .bg(t.background
-                                                                .mix(t.foreground, 0.08)),
-                                                    )
-                                                    .children_with_response(|ui| {
-                                                        ui.text(fmt_bytes(track.size))
-                                                            .text_sm()
-                                                            .muted();
-                                                    });
-                                                r
-                                            };
-                                            ui.tooltip(
-                                                &size_resp,
-                                                format!(
-                                                    "文件大小：{} 字节",
-                                                    fmt_thousands(track.size)
-                                                ),
-                                            );
-                                        }
-                                    });
-                                }
-                                if light_flat {
-                                    ui.text(format!("{} · {}", track.format, src_label))
-                                        .text_sm()
-                                        .muted();
-                                } else {
-                                    ui.container(
-                                        Style::row()
-                                            .px(9)
-                                            .py(3)
-                                            .rounded(999.0)
-                                            .bg(t.background.mix(t.foreground, 0.08)),
-                                    )
-                                    .children(|ui| {
-                                        ui.text(format!("{} · {}", track.format, src_label))
-                                            .text_sm()
-                                            .muted();
-                                    });
-                                }
-                            });
-                            if let Some(dl) = &self.dl
-                                && Some(dl.id) == self.current
-                            {
-                                let txt = match dl.total {
-                                    Some(t) if t > 0 => format!(
-                                        "正在缓冲 {:.0}% · {} / {}",
-                                        dl.got as f64 * 100.0 / t as f64,
-                                        fmt_bytes(dl.got),
-                                        fmt_bytes(t)
-                                    ),
-                                    _ => format!("正在缓冲 {}", fmt_bytes(dl.got)),
-                                };
-                                ui.text(txt).text_sm().text_color(t.accent);
-                            }
-                            if matches!(track.source, SourceRef::Local(_)) {
-                                ui.row().gap(8).items_center().children(|ui| {
-                                    if ui
-                                        .button("编辑歌曲信息")
-                                        .icon(IconName::Edit)
-                                        .outline()
-                                        .small()
-                                        .tooltip("修改歌曲标题/歌手/专辑并写回音频文件标签")
-                                        .clicked()
-                                    {
-                                        self.open_edit_meta(track, ui);
-                                    }
-                                    if ui
-                                        .button("打开目录")
-                                        .icon(IconName::FolderOpen)
-                                        .outline()
-                                        .small()
-                                        .tooltip("在资源管理器中打开该歌曲所在目录并选中文件")
-                                        .clicked()
-                                    {
-                                        win::reveal_in_explorer(&track.path);
-                                    }
-                                });
-                            }
-                        }
-                        None => {
-                            ui.text("未在播放")
-                                .text_size(18.0)
-                                .font_semibold()
-                                .muted();
-                            ui.text("从左侧选择一首歌曲开始播放")
-                                .muted()
-                                .text_sm();
-                        }
-                    }
-                });
             });
+        if clear_clicked {
+            self.clear_playlist();
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -4766,6 +4585,150 @@ impl DMusic {
     }
 
     // -----------------------------------------------------------------------
+    // 歌曲「详情」弹窗：分组只读展示曲库字段 + 本地曲目现场 lofty 技术参数
+
+    fn details_dialog(&mut self, ui: &mut Ui<'_>) {
+        let t = ui.theme();
+        let mut do_close = false;
+        let track: Option<Track> = self
+            .details_track
+            .and_then(|id| self.lib_index.get(&id).copied())
+            .and_then(|i| self.library.get(i).cloned());
+        let tech = self.details_tech.clone();
+        ui.dialog(DIALOG_DETAILS)
+            .title("歌曲详情")
+            .w(560)
+            .children(|ui| {
+                let Some(tr) = &track else {
+                    ui.text("歌曲已不在曲库中").muted();
+                    return;
+                };
+                ui.text("只读信息，所有值可拖选复制")
+                    .muted()
+                    .text_sm();
+                ui.separator();
+
+                ui.column().w_fill().gap(4).children(|ui| {
+                    ui.text("基本信息").font_semibold().text_sm();
+                    detail_row(ui, "标题", or_dash(&tr.title));
+                    detail_row(ui, "歌手", or_dash(&tr.artist));
+                    detail_row(ui, "专辑", or_dash(&tr.album));
+                    let dur_txt = if tr.duration > 0.0 {
+                        format!("{}（{:.2} 秒）", fmt_time(tr.duration), tr.duration)
+                    } else {
+                        "—".to_string()
+                    };
+                    detail_row(ui, "时长", &dur_txt);
+                    detail_row(ui, "格式", or_dash(&tr.format));
+                    detail_row(ui, "音质", or_dash(&tr.quality));
+                });
+
+                ui.separator();
+                ui.column().w_fill().gap(4).children(|ui| {
+                    ui.text("音频参数").font_semibold().text_sm();
+                    match (&tr.source, &tech) {
+                        (SourceRef::Local(_), Some(Ok(ti))) => {
+                            detail_row(ui, "编码/类型", or_dash(&ti.codec));
+                            let bd = ti
+                                .bit_depth
+                                .map(|v| format!("{v} bit"))
+                                .unwrap_or_else(|| "—".into());
+                            detail_row(ui, "位深", &bd);
+                            let sr = ti
+                                .sample_rate
+                                .map(|v| format!("{v} Hz（{:.1} kHz）", v as f64 / 1000.0))
+                                .unwrap_or_else(|| "—".into());
+                            detail_row(ui, "采样率", &sr);
+                            let br = match (ti.audio_bitrate, ti.overall_bitrate) {
+                                (Some(a), Some(o)) if a != o => {
+                                    format!("音频 {a} kbps · 整体 {o} kbps")
+                                }
+                                (Some(a), _) => format!("{a} kbps"),
+                                (None, Some(o)) => format!("{o} kbps（整体）"),
+                                _ => "—".into(),
+                            };
+                            detail_row(ui, "比特率", &br);
+                            let ch = ti
+                                .channels
+                                .map(|v| match v {
+                                    1 => "1（单声道）".to_string(),
+                                    2 => "2（立体声）".to_string(),
+                                    n => format!("{n} 声道"),
+                                })
+                                .unwrap_or_else(|| "—".into());
+                            detail_row(ui, "声道", &ch);
+                            let ldur = if ti.duration > 0.0 {
+                                format!("{}（{:.2} 秒）", fmt_time(ti.duration), ti.duration)
+                            } else {
+                                "—".into()
+                            };
+                            detail_row(ui, "文件时长", &ldur);
+                        }
+                        (SourceRef::Local(_), Some(Err(e))) => {
+                            ui.text(format!("读取本地文件技术参数失败：{e}"))
+                                .text_sm()
+                                .text_color(t.accent)
+                                .selectable()
+                                .w_fill();
+                        }
+                        (SourceRef::Local(_), None) => {
+                            ui.text("未读取到技术参数").muted().text_sm();
+                        }
+                        (SourceRef::WebDav(_), _) => {
+                            ui.text("远程（WebDAV）曲目仅显示曲库记录信息，不现场读取文件技术参数")
+                                .muted()
+                                .text_sm()
+                                .w_fill();
+                        }
+                    }
+                });
+
+                ui.separator();
+                ui.column().w_fill().gap(4).children(|ui| {
+                    ui.text("文件与来源").font_semibold().text_sm();
+                    let size_txt = if tr.size > 0 {
+                        format!("{}（{} 字节）", fmt_bytes(tr.size), fmt_thousands(tr.size))
+                    } else {
+                        "—".into()
+                    };
+                    detail_row(ui, "文件大小", &size_txt);
+                    detail_row(ui, "文件名", or_dash(&tr.file_name));
+                    detail_row(ui, "所在目录", or_dash(&tr.dir_name));
+                    detail_row(ui, "路径", or_dash(&tr.path));
+                    let src_txt = self.track_source_label(tr);
+                    detail_row(ui, "数据源", or_dash(&src_txt));
+                    let lyric_txt = match &tr.lyrics {
+                        LyricsSource::None => "无".to_string(),
+                        LyricsSource::Text(txt) => {
+                            format!("文本歌词（{} 行）", txt.lines().count())
+                        }
+                        LyricsSource::Remote { url, .. } => format!("远程歌词：{url}"),
+                    };
+                    detail_row(ui, "歌词来源", &lyric_txt);
+                    detail_row(
+                        ui,
+                        "内嵌封面",
+                        if tr.has_cover { "有" } else { "无" },
+                    );
+                });
+
+                ui.row().w_fill().justify_end().children(|ui| {
+                    if ui.button("关闭").primary().clicked() {
+                        do_close = true;
+                    }
+                });
+            });
+        let dismissed = ui.dialog_dismissed(DIALOG_DETAILS);
+        if do_close {
+            ui.close_dialog(DIALOG_DETAILS);
+        }
+        if do_close || dismissed {
+            self.details_track = None;
+            self.details_tech = None;
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // 在线歌词搜索弹窗（lrclib.net）
 
     fn lyric_search_dialog(&mut self, ui: &mut Ui<'_>) {
@@ -5130,6 +5093,18 @@ fn follow_lyric_scroll(
     }
 }
 
+/// 详情弹窗的一行：左侧固定宽标签、右侧可选中的值（长路径自动折行）。
+fn detail_row(ui: &mut Ui<'_>, label: &str, value: &str) {
+    ui.row().w_fill().gap(12).items_start().children(|ui| {
+        ui.text(label).muted().text_sm().w(88);
+        ui.text(value).text_sm().selectable().w_fill();
+    });
+}
+
+fn or_dash(s: &str) -> &str {
+    if s.trim().is_empty() { "—" } else { s }
+}
+
 fn tag(ui: &mut Ui<'_>, text: &str, color: Color) {
     ui.container(
         Style::row()
@@ -5279,7 +5254,9 @@ impl App for DMusic {
         let dialog_open = ui.is_dialog_open(DIALOG_SETTINGS)
             || ui.is_dialog_open(DIALOG_LYRIC_SEARCH)
             || ui.is_dialog_open(DIALOG_EDIT_META)
-            || ui.is_dialog_open(DIALOG_DELETE_PLAYLIST);
+            || ui.is_dialog_open(DIALOG_DELETE_PLAYLIST)
+            || ui.is_dialog_open(DIALOG_DETAILS)
+            || ui.is_dialog_open(DIALOG_PLAYLIST);
         if !dialog_open && ui.take_key(Key::F11) {
             self.toggle_lyric_full();
         }
@@ -5336,9 +5313,6 @@ impl App for DMusic {
                 ui.row().w_fill().h_fill().children(|ui| {
                     self.left_panel(ui);
                     self.center_panel(ui, h);
-                    if self.cfg.show_right_panel {
-                        self.right_panel(ui, h);
-                    }
                 });
             });
         }
@@ -5346,6 +5320,8 @@ impl App for DMusic {
         self.lyric_search_dialog(ui);
         self.edit_meta_dialog(ui);
         self.delete_playlist_dialog(ui);
+        self.details_dialog(ui);
+        self.playlist_sheet(ui);
 
         let toasts = std::mem::take(&mut self.toasts);
         for msg in toasts {
@@ -5592,13 +5568,6 @@ impl App for DMusic {
     }
 }
 
-fn fit_size(w: f32, h: f32, max_w: f32, max_h: f32) -> (f32, f32) {
-    if w <= 0.0 || h <= 0.0 {
-        return (max_w, max_h);
-    }
-    let scale = (max_w / w).min(max_h / h);
-    ((w * scale).round().max(1.0), (h * scale).round().max(1.0))
-}
 
 fn fmt_time(secs: f64) -> String {
     let s = if secs.is_finite() && secs > 0.0 {
@@ -5702,11 +5671,26 @@ fn song_menu_track_tools(
 ) -> Option<SongMenuAction> {
     let mut act = None;
     if ui
+        .menu_item("歌曲详情")
+        .icon(IconName::Info)
+        .clicked()
+    {
+        act = Some(SongMenuAction::Details { id: track_id });
+    }
+    if ui
         .menu_item("搜索/替换歌词")
         .icon(IconName::Search)
         .clicked()
     {
         act = Some(SongMenuAction::LyricSearch { id: track_id });
+    }
+    if is_local
+        && ui
+            .menu_item("编辑歌曲信息")
+            .icon(IconName::Edit)
+            .clicked()
+    {
+        act = Some(SongMenuAction::EditMeta { id: track_id });
     }
     if is_local
         && ui

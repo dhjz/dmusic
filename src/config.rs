@@ -106,8 +106,6 @@ pub struct AppConfig {
     pub volume: f32,
     /// 主窗口主题：深色（默认）或白色（网易云式浅灰白）。
     pub theme: ThemeMode,
-    /// 是否显示右侧面板（播放列表 + 封面歌曲信息）；顶栏 PanelRight 按钮切换。
-    pub show_right_panel: bool,
     /// 预留：歌词在线补取（默认关闭，后续版本启用）。
     pub lyrics_online: bool,
     /// 关闭主窗口时最小化到托盘（音乐继续播放）。
@@ -170,7 +168,6 @@ impl Default for AppConfig {
             webdav: Vec::new(),
             volume: 0.8,
             theme: ThemeMode::Dark,
-            show_right_panel: true,
             lyrics_online: false,
             close_to_tray: true,
             update_mirror: "https://x.199311.xyz/".to_string(),
@@ -539,15 +536,12 @@ mod tests {
         let back: AppConfig = serde_json::from_str(&text).unwrap();
         assert_eq!(back.theme, ThemeMode::Light);
 
-        // 右侧面板默认显示；旧配置缺字段时保持显示；隐藏状态可写入读回。
-        assert!(cfg.show_right_panel);
-        let old: AppConfig = serde_json::from_str(r#"{"theme":"light"}"#).unwrap();
-        assert!(old.show_right_panel);
-        cfg.show_right_panel = false;
-        let text = serde_json::to_string(&cfg).unwrap();
-        assert!(text.contains("\"show_right_panel\":false"));
-        let back: AppConfig = serde_json::from_str(&text).unwrap();
-        assert!(!back.show_right_panel);
+        // 旧版 config.json 里的 show_right_panel 字段已废弃：读入时忽略、写回时不再出现。
+        let old = r#"{"theme":"light","show_right_panel":false}"#;
+        let parsed: AppConfig = serde_json::from_str(old).unwrap();
+        assert_eq!(parsed.theme, ThemeMode::Light);
+        let text = serde_json::to_string(&parsed).unwrap();
+        assert!(!text.contains("show_right_panel"));
     }
 
     #[test]

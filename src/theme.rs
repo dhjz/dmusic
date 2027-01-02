@@ -2,7 +2,7 @@
 //! 选择持久化在 `config.json` 的 `theme` 字段；主窗口通过 `ui.set_theme(...)` 即时切换。
 //! 各主题里写死的渐变 / 阴影 / 标签色也统一收敛在这里，避免散落在界面代码中。
 
-use cpui::{Color, Theme};
+use cpui::{Color, MotionEffect, Theme};
 use serde::{Deserialize, Serialize};
 
 /// 主强调色：两套主题共用同一品牌珊瑚红。
@@ -42,6 +42,12 @@ pub fn theme(mode: ThemeMode) -> Theme {
     }
 }
 
+/// 关闭 hover / 焦点等状态过渡动效（cpui 的 `MotionEffect::Feedback`）：
+/// 按钮悬停直接变色，右键菜单高亮不再从上一行滑过来；弹窗 / 面板滑入（Popup）与滚动不受影响。
+fn no_hover_motion(theme: Theme) -> Theme {
+    theme.with_motion_effect(MotionEffect::Feedback, false)
+}
+
 /// 深色主题：与引入主题切换前 `main.rs` 内联的配色逐值一致。
 pub fn dark() -> Theme {
     let mut theme = Theme::dark();
@@ -52,7 +58,7 @@ pub fn dark() -> Theme {
     theme.muted_foreground = Color::hex(0x9c9caa);
     theme = theme.with_accent(Color::hex(self::ACCENT));
     theme.accent_foreground = Color::hex(0xffffff);
-    theme
+    no_hover_motion(theme)
 }
 
 /// 白色主题：网易云式浅灰白（外层 / 侧栏灰、面板与卡片白），强调色沿用珊瑚红。
@@ -65,7 +71,7 @@ pub fn light() -> Theme {
     theme.muted_foreground = Color::hex(0x8a8a94);
     theme = theme.with_accent(Color::hex(self::ACCENT));
     theme.accent_foreground = Color::hex(0xffffff);
-    theme
+    no_hover_motion(theme)
 }
 
 /// 中栏（歌词区）背景渐变色标：返回（起点、中点、终点）。

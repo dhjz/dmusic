@@ -654,6 +654,60 @@ pub fn write_tags(path: &Path, title: &str, artist: &str, album: &str) -> Result
     Ok(parse_audio_meta(path, mtime_ms, meta_fs.len()))
 }
 
+/// 「详情」弹窗用的音频技术参数（由 lofty 现场读取本地文件头部得到）。
+#[derive(Clone, Debug, Default)]
+pub struct TechInfo {
+    pub bit_depth: Option<u8>,
+    pub sample_rate: Option<u32>,
+    pub audio_bitrate: Option<u32>,
+    pub overall_bitrate: Option<u32>,
+    pub channels: Option<u8>,
+    pub codec: String,
+    pub duration: f64,
+}
+
+fn codec_label(ft: lofty::file::FileType) -> String {
+    use lofty::file::FileType;
+    match ft {
+        FileType::Aac => "AAC (ADTS)",
+        FileType::Aiff => "AIFF",
+        FileType::Ape => "Monkey's Audio (APE)",
+        FileType::Dff => "DSD (DFF)",
+        FileType::Dsf => "DSD (DSF)",
+        FileType::Flac => "FLAC",
+        FileType::Mpeg => "MPEG Audio (MP3)",
+        FileType::Mp4 => "MPEG-4 Audio (M4A)",
+        FileType::Mpc => "Musepack",
+        FileType::Opus => "Opus",
+        FileType::Vorbis => "Ogg Vorbis",
+        FileType::Speex => "Speex",
+        FileType::Wav => "PCM (WAV)",
+        FileType::WavPack => "WavPack",
+        FileType::Custom(name) => name,
+        _ => "未知",
+    }
+    .to_string()
+}
+
+/// 现场读取本地音频文件的技术参数（只读文件头，同步阻塞调用，应在打开详情弹窗时调用）。
+pub fn read_tech_info(path: &Path) -> Result<TechInfo, String> {
+    let probe = Probe::open(path).map_err(|e| format!("无法打开文件：{e}"))?;
+    let probe = probe
+        .guess_file_type()
+        .map_err(|e| format!("无法识别音频格式：{e}"))?;
+    let tf = probe.read().map_err(|e| format!("解析音频文件失败：{e}"))?;
+    let p = tf.properties();
+    Ok(TechInfo {
+        bit_depth: p.bit_depth(),
+        sample_rate: p.sample_rate(),
+        audio_bitrate: p.audio_bitrate(),
+        overall_bitrate: p.overall_bitrate(),
+        channels: p.channels(),
+        codec: codec_label(tf.file_type()),
+        duration: p.duration().as_secs_f64(),
+    })
+}
+
 // ---------------------------------------------------------------------------
 // 封面
 
